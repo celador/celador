@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>ai.elier.celador</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/libexec/celadord</string>
+		<string>run</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<!-- Restarted after a crash or kill, never after a clean exit (quit, off). -->
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<!-- A hint that keeps launchd from throttling it; not a guarantee. -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<!-- Socket activation: launchd owns the socket, and a new connection
+	     starts the daemon again after a quit (it then answers `start`). -->
+	<key>Sockets</key>
+	<dict>
+		<key>Listeners</key>
+		<dict>
+			<key>SockPathName</key>
+			<string>/var/run/celador.sock</string>
+			<!-- 0660 -->
+			<key>SockPathMode</key>
+			<integer>432</integer>
+			<key>SockPathOwner</key>
+			<integer>0</integer>
+			<!-- admin -->
+			<key>SockPathGroup</key>
+			<integer>80</integer>
+		</dict>
+	</dict>
+	<key>StandardErrorPath</key>
+	<string>/Library/Application Support/Celador/celadord.log</string>
+	<key>StandardOutPath</key>
+	<string>/Library/Application Support/Celador/celadord.log</string>
+</dict>
+</plist>

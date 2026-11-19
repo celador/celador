@@ -1,0 +1,318 @@
+{"bug_type":"298","timestamp":"2026-11-15 17:43:09.00 +0000","os_version":"macOS 27.2.1 (26B131)","roots_installed":0,"incident_id":"00000000-0000-0000-0000-000000000000"}
+{
+  "build" : "macOS 27.2.1 (26B131)",
+  "product" : "Mac00,0",
+  "kernel" : "Darwin Kernel Version 27.2.0: Wed Oct 14 23:47:58 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T6050",
+  "incident" : "00000000-0000-0000-0000-000000000000",
+  "crashReporterKey" : "00000000-0000-0000-0000-000000000000",
+  "date" : "2026-11-15 17:43:09.88 +0000",
+  "codeSigningMonitor" : 2,
+  "bug_type" : "298",
+  "developerMode" : 1,
+  "appleIntelligenceStatus" : {
+    "state" : "available"
+  },
+  "timeDelta" : 3816541,
+  "memoryStatus" : {
+    "compressorSize" : 1998171,
+    "compressions" : 92005334,
+    "decompressions" : 51941416,
+    "zoneMapCap" : 25260933120,
+    "largestZone" : "APFS_4K_OBJS",
+    "largestZoneSize" : 587776000,
+    "pageSize" : 16384,
+    "uncompressed" : 4407864,
+    "zoneMapSize" : 2696249344,
+    "memoryPages" : {
+      "active" : 665563,
+      "throttled" : 0,
+      "fileBacked" : 464217,
+      "wired" : 799770,
+      "anonymous" : 865009,
+      "purgeable" : 0,
+      "inactive" : 657786,
+      "free" : 14233,
+      "speculative" : 5877
+    }
+  },
+  "largestProcess" : "python3.14",
+  "genCounter" : 0,
+  "processes" : [
+    {
+      "states" : [],
+      "genCount" : 0,
+      "purgeable" : 0,
+      "rpages" : 8274,
+      "physicalPages" : {
+        "internal" : [
+          2,
+          8172
+        ]
+      },
+      "mem_regions" : 287,
+      "uuid" : "00000000-0000-0000-0000-000000000000",
+      "fds" : 25,
+      "name" : "healthappd",
+      "priority" : 0,
+      "csTrustLevel" : 4294967295,
+      "cpuTime" : 10.215162,
+      "freeze_skip_reason:" : "none",
+      "idleDelta" : 3849885,
+      "age" : 3729543987610,
+      "coalition" : 23836,
+      "csFlags" : 570442241,
+      "reason" : "low-swap",
+      "pid" : 46988,
+      "lifetimeMax" : 8431,
+      "killDelta" : 93055
+    },
+    {
+      "states" : [],
+      "genCount" : 0,
+      "purgeable" : 0,
+      "rpages" : 8171,
+      "physicalPages" : {
+        "internal" : [
+          2,
+          8101
+        ]
+      },
+      "mem_regions" : 296,
+      "uuid" : "00000000-0000-0000-0000-000000000000",
+      "fds" : 25,
+      "name" : "healthappd",
+      "priority" : 0,
+      "csTrustLevel" : 4294967295,
+      "cpuTime" : 6.664839,
+      "freeze_skip_reason:" : "none",
+      "idleDelta" : 8375709,
+      "age" : 2949141654489,
+      "coalition" : 10360,
+      "csFlags" : 570442241,
+      "reason" : "idle-exit",
+      "pid" : 20149,
+      "lifetimeMax" : 8310,
+      "killDelta" : 30385633
+    },
+    {
+      "states" : [],
+      "genCount" : 0,
+      "purgeable" : 0,
+      "rpages" : 8154,
+      "physicalPages" : {
+        "internal" : [
+          2,
+          8052
+        ]
+      },
+      "mem_regions" : 291,
+      "uuid" : "00000000-0000-0000-0000-000000000000",
+      "fds" : 25,
+      "name" : "healthappd",
+      "priority" : 0,
+      "csTrustLevel" : 4294967295,
+      "cpuTime" : 8.396009,
+      "freeze_skip_reason:" : "none",
+      "idleDelta" : 403982440815,
+      "age" : 3420684188201,
+      "coalition" : 13793,
+      "csFlags" : 570442241,
+      "reason" : "idle-exit",
+      "pid" : 41975,
+      "lifetimeMax" : 8319,
+      "killDelta" : 66079747
+    },
+    {
+      "states" : [],
+      "genCount" : 0,
+      "purgeable" : 0,
+      "rpages" : 7906,
+      "physicalPages" : {
+        "internal" : [
+          271,
+          7534
+        ]
+      },
+      "mem_regions" : 137,
+      "uuid" : "00000000-0000-0000-0000-000000000000",
+      "fds" : 64,
+      "name" : "chronod",
+      "priority" : 0,
+      "csTrustLevel" : 4294967295,
+      "cpuTime" : 64.294652,
+      "freeze_skip_reason:" : "none",
+      "idleDelta" : 123011527,
+      "age" : 6363336060181,
+      "coalition" : 10360,
+      "csFlags" : 570442241,
+      "reason" : "idle-exit",
+      "pid" : 68802,
+      "lifetimeMax" : 7920,
+      "killDelta" : 101060288
+    },
+    {
+      "states" : [],
+      "genCount" : 0,
+      "purgeable" : 0,
+      "rpages" : 6366,
+      "physicalPages" : {
+        "internal" : [
+          972,
+          5292
+        ]
+      },
+      "mem_regions" : 159,
+      "uuid" : "00000000-0000-0000-0000-000000000000",
+      "fds" : 64,
+      "name" : "chronod",
+      "priority" : 0,
+      "csTrustLevel" : 4294967295,
+      "cpuTime" : 6.509949,
+      "freeze_skip_reason:" : "none",
+      "idleDelta" : 233711288,
+      "age" : 33821969548,
+      "coalition" : 40839,
+      "csFlags" : 570442241,
+      "reason" : "low-swap",
+      "pid" : 55475,
+      "lifetimeMax" : 6432,
+      "killDelta" : 54896889425
+    },
+    {
+      "uuid" : "00000000-0000-0000-0000-000000000000",
+      "states" : [
+        "active"
+      ],
+      "csFlags" : 570522385,
+      "purgeable" : 0,
+      "age" : 6559010303553,
+      "fds" : 512,
+      "coalition" : 724,
+      "csTrustLevel" : 4294967295,
+      "rpages" : 29341,
+      "priority" : 40,
+      "mem_regions" : 1361,
+      "physicalPages" : {
+        "internal" : [
+          8316,
+          20881
+        ]
+      },
+      "freeze_skip_reason:" : "none",
+      "pid" : 953,
+      "cpuTime" : 4557.752294,
+      "name" : "mds_stores",
+      "lifetimeMax" : 44591
+    },
+    {
+      "uuid" : "00000000-0000-0000-0000-000000000000",
+      "states" : [
+        "active"
+      ],
+      "csFlags" : 570522385,
+      "purgeable" : 0,
+      "age" : 4172675550800,
+      "fds" : 64,
+      "coalition" : 24400,
+      "csTrustLevel" : 4294967295,
+      "rpages" : 320,
+      "priority" : 40,
+      "mem_regions" : 92,
+      "physicalPages" : {
+        "internal" : [
+          27,
+          278
+        ]
+      },
+      "freeze_skip_reason:" : "none",
+      "pid" : 31727,
+      "cpuTime" : 1.631319,
+      "name" : "mds_stores",
+      "lifetimeMax" : 332
+    },
+    {
+      "states" : [],
+      "genCount" : 0,
+      "purgeable" : 0,
+      "rpages" : 7620,
+      "physicalPages" : {
+        "internal" : [
+          2,
+          7516
+        ]
+      },
+      "mem_regions" : 283,
+      "uuid" : "00000000-0000-0000-0000-000000000000",
+      "fds" : 25,
+      "name" : "healthappd",
+      "priority" : 0,
+      "csTrustLevel" : 4294967295,
+      "cpuTime" : 4.287867,
+      "freeze_skip_reason:" : "none",
+      "idleDelta" : 472143,
+      "age" : 4369913404,
+      "coalition" : 41136,
+      "csFlags" : 570442241,
+      "reason" : "low-swap",
+      "pid" : 1128,
+      "lifetimeMax" : 7659,
+      "killDelta" : 49603445670
+    },
+    {
+      "states" : [],
+      "genCount" : 0,
+      "purgeable" : 0,
+      "rpages" : 8193,
+      "physicalPages" : {
+        "internal" : [
+          2,
+          8091
+        ]
+      },
+      "mem_regions" : 295,
+      "uuid" : "00000000-0000-0000-0000-000000000000",
+      "fds" : 25,
+      "name" : "healthappd",
+      "priority" : 0,
+      "csTrustLevel" : 4294967295,
+      "cpuTime" : 4.283728,
+      "freeze_skip_reason:" : "none",
+      "idleDelta" : 7483816,
+      "age" : 18446744039388424998,
+      "coalition" : 13793,
+      "csFlags" : 570442241,
+      "reason" : "low-swap",
+      "pid" : 58770,
+      "lifetimeMax" : 8258,
+      "killDelta" : 49526618853
+    },
+    {
+      "states" : [],
+      "genCount" : 0,
+      "purgeable" : 0,
+      "rpages" : 1189,
+      "physicalPages" : {
+        "internal" : [
+          1173,
+          0
+        ]
+      },
+      "mem_regions" : 75,
+      "uuid" : "00000000-0000-0000-0000-000000000000",
+      "fds" : 25,
+      "name" : "AppleIntelligenceReportingProces",
+      "priority" : 0,
+      "csTrustLevel" : 4294967295,
+      "cpuTime" : 0.989438,
+      "freeze_skip_reason:" : "none",
+      "idleDelta" : 276649,
+      "age" : 18446743982239655038,
+      "coalition" : 852,
+      "csFlags" : 570522385,
+      "reason" : "per-process-limit",
+      "pid" : 15153,
+      "lifetimeMax" : 1514,
+      "killDelta" : 91595417382
+    }
+  ]
+}

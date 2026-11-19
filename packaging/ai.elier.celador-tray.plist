@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>ai.elier.celador-tray</string>
+	<!-- -login: if Celador is off (quit), the app exits 0 without touching
+	     the socket, so it doesn't wake the daemon. -->
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Applications/Celador.app/Contents/MacOS/Celador</string>
+		<string>--login</string>
+	</array>
+	<!-- In every account's GUI session, at login. -->
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<!-- Restarted after a crash, never after a clean exit (Quit, off). -->
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+</dict>
+</plist>

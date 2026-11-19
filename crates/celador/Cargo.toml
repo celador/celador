@@ -1,0 +1,9 @@
+[package]
+name = "celador"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+celador-core = { path = "../core" }
+tinyjson.workspace = true
+libc.workspace = true

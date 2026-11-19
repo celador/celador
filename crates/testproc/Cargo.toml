@@ -1,0 +1,8 @@
+[package]
+name = "celador-testproc"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+# Dev-only helper for live tests: burns CPU, grows memory, or sleeps.
+[dependencies]

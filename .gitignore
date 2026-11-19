@@ -1,0 +1,9 @@
+/target
+*.tmp
+__pycache__/
+
+# Machine-specific output from live tests, budgets and app snapshots: never commit
+docs/app/
+docs/live-tests-*.txt
+docs/budgets-*/
+docs/*-installed/

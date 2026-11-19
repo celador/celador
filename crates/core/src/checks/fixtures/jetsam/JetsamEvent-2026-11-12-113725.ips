@@ -1,0 +1,150 @@
+{"bug_type":"298","timestamp":"2026-11-12 11:37:25.00 +0000","os_version":"macOS 27.2.1 (26B131)","roots_installed":0,"incident_id":"00000000-0000-0000-0000-000000000000"}
+{
+  "build" : "macOS 27.2.1 (26B131)",
+  "product" : "Mac00,0",
+  "kernel" : "Darwin Kernel Version 27.2.0: Wed Oct 14 23:47:58 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T6050",
+  "incident" : "00000000-0000-0000-0000-000000000000",
+  "crashReporterKey" : "00000000-0000-0000-0000-000000000000",
+  "date" : "2026-11-12 11:37:25.90 +0000",
+  "codeSigningMonitor" : 2,
+  "bug_type" : "298",
+  "developerMode" : 1,
+  "appleIntelligenceStatus" : {
+    "state" : "available"
+  },
+  "timeDelta" : 553964,
+  "memoryStatus" : {
+    "compressorSize" : 992062,
+    "compressions" : 1192021,
+    "decompressions" : 44536,
+    "zoneMapCap" : 25260933120,
+    "largestZone" : "APFS_4K_OBJS",
+    "largestZoneSize" : 1293975552,
+    "pageSize" : 16384,
+    "uncompressed" : 1066499,
+    "zoneMapSize" : 2137128960,
+    "memoryPages" : {
+      "active" : 962578,
+      "throttled" : 0,
+      "fileBacked" : 934017,
+      "wired" : 300939,
+      "anonymous" : 1199271,
+      "purgeable" : 10211,
+      "inactive" : 1136011,
+      "free" : 743840,
+      "speculative" : 34699
+    }
+  },
+  "largestProcess" : "python3.14",
+  "genCounter" : 0,
+  "processes" : [
+    {
+      "states" : [],
+      "genCount" : 0,
+      "purgeable" : 0,
+      "rpages" : 1199,
+      "physicalPages" : {
+        "internal" : [
+          1128,
+          49
+        ]
+      },
+      "mem_regions" : 152,
+      "uuid" : "00000000-0000-0000-0000-000000000000",
+      "fds" : 25,
+      "name" : "systemsettingsagent",
+      "priority" : 0,
+      "csTrustLevel" : 4294967295,
+      "cpuTime" : 3.011475,
+      "freeze_skip_reason:" : "none",
+      "idleDelta" : 1724069,
+      "age" : 346212594,
+      "coalition" : 840,
+      "csFlags" : 570522385,
+      "reason" : "per-process-limit",
+      "pid" : 3178,
+      "lifetimeMax" : 2120,
+      "killDelta" : 20365
+    },
+    {
+      "uuid" : "00000000-0000-0000-0000-000000000000",
+      "states" : [
+        "active"
+      ],
+      "csFlags" : 570522385,
+      "purgeable" : 0,
+      "age" : 2337339070,
+      "fds" : 512,
+      "coalition" : 724,
+      "csTrustLevel" : 4294967295,
+      "rpages" : 5306,
+      "priority" : 40,
+      "mem_regions" : 562,
+      "physicalPages" : {
+        "internal" : [
+          3871,
+          1327
+        ]
+      },
+      "freeze_skip_reason:" : "none",
+      "pid" : 953,
+      "cpuTime" : 14.525635,
+      "name" : "mds_stores",
+      "lifetimeMax" : 6896
+    },
+    {
+      "uuid" : "00000000-0000-0000-0000-000000000000",
+      "states" : [
+        "active"
+      ],
+      "csFlags" : 570522369,
+      "purgeable" : 0,
+      "age" : 2573325642,
+      "fds" : 25,
+      "coalition" : 406,
+      "csTrustLevel" : 4294967295,
+      "rpages" : 42375,
+      "priority" : 170,
+      "mem_regions" : 1720,
+      "physicalPages" : {
+        "internal" : [
+          14262,
+          2038
+        ]
+      },
+      "freeze_skip_reason:" : "none",
+      "pid" : 635,
+      "cpuTime" : 24.381219,
+      "name" : "WindowServer",
+      "lifetimeMax" : 58814
+    },
+    {
+      "states" : [],
+      "genCount" : 0,
+      "purgeable" : 0,
+      "rpages" : 972,
+      "physicalPages" : {
+        "internal" : [
+          823,
+          124
+        ]
+      },
+      "mem_regions" : 159,
+      "uuid" : "00000000-0000-0000-0000-000000000000",
+      "fds" : 25,
+      "name" : "systemsettingsagent",
+      "priority" : 0,
+      "csTrustLevel" : 4294967295,
+      "cpuTime" : 58.732146,
+      "freeze_skip_reason:" : "none",
+      "idleDelta" : 292,
+      "age" : 18446744063278867969,
+      "coalition" : 3715,
+      "csFlags" : 570522385,
+      "reason" : "per-process-limit",
+      "pid" : 9824,
+      "lifetimeMax" : 1159,
+      "killDelta" : 13294485969
+    }
+  ]
+}
