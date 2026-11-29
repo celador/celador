@@ -494,4 +494,4 @@ comment.
 
 ## License
 
-TBD.
+MIT. See [LICENSE](LICENSE).
