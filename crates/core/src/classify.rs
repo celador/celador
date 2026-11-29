@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::launchd::LaunchItem;
 use crate::sample::Proc;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// Folders whose programs are never force quit (spec: never-kill list).
 pub const NEVER_KILL_PREFIXES: &[&str] = &["/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/"];
@@ -76,6 +77,24 @@ pub fn is_vm(p: &Proc, cfg: &Config) -> bool {
     name_in(&p.name, &cfg.tier3_names) || p.path.contains("Virtualization.VirtualMachine")
 }
 
+/// Decide which processes are a local model server (`model_server` in the
+/// catalog), once per process and catalog load (`gen` changes whenever the
+/// catalog is applied). Only a process big enough for the hog or leak rule
+/// is decided, so an interpreter's command is read only then.
+pub fn mark_model_servers(table: &mut [Proc], cat: &crate::tier::Catalog, cfg: &Config, gen: u64) {
+    let floor = cfg.hog_mb.min(cfg.leak_min_mb) << 20;
+    for p in table.iter_mut().filter(|p| p.st.model_gen != gen && !p.restricted && p.footprint >= floor) {
+        p.st.model_gen = gen;
+        let args = name_in(&p.name, INTERPRETERS).then(|| p.args());
+        // The interpreter as started (uv's `…/tools/mlx-lm/bin/python`) and
+        // the script it runs.
+        let mut words = args.as_deref().unwrap_or("").split_whitespace();
+        let first = words.next().unwrap_or("");
+        let script = words.find(|w| !w.starts_with('-')).unwrap_or("");
+        p.st.model_server = cat.model_server_of(&p.path, &[first, script]).map(std::sync::Arc::from);
+    }
+}
+
 pub fn is_dev_tool(p: &Proc, cfg: &Config) -> bool {
     name_in(&p.name, &cfg.dev_tools) || is_simulator(p, cfg)
 }
@@ -134,6 +153,30 @@ pub fn script_name(name: &str, args: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Per-process info checks a catalog group's members never get: the group
+/// is one thing (the iOS Simulator), typical on this Mac, not dozens of
+/// "new" or "long-running" programs.
+pub const GROUPED_SKIP: &[&str] = &["new_program", "long_running"];
+
+/// Decide each process's catalog group (by path), once per process and
+/// catalog load (`gen` changes whenever the catalog is applied).
+pub fn mark_groups(table: &mut [Proc], cat: &crate::tier::Catalog, gen: u64) {
+    for p in table.iter_mut().filter(|p| p.st.group_gen != gen) {
+        p.st.group_gen = gen;
+        p.st.group = cat.group_of(&p.path).map(Arc::from);
+    }
+}
+
+/// Drop the per-process info findings (`GROUPED_SKIP`) about members of a
+/// catalog group. `table` is sorted by pid.
+pub fn drop_grouped_info(mut obs: Vec<crate::findings::Observation>, table: &[Proc]) -> Vec<crate::findings::Observation> {
+    obs.retain(|o| {
+        !GROUPED_SKIP.contains(&o.check)
+            || !table.binary_search_by_key(&o.pid, |q| q.pid).is_ok_and(|j| table[j].start_us == o.start_us && table[j].st.group.is_some())
+    });
+    obs
 }
 
 /// Programs that launchd runs on purpose (from the launchd folders).
@@ -279,5 +322,47 @@ mod tests {
         assert!(!k.is_known(&a, Some("python3 other.py")));
         a.path = Arc::from("/usr/bin/python3");
         assert!(k.is_known(&a, None));
+    }
+
+    #[test]
+    fn a_simulator_runtime_process_and_a_simulator_app_get_no_new_program_or_long_running() {
+        use crate::checks::process::{ProcChecks, ProcCtx};
+        use crate::profile::{DayAcc, Exclusions, Opts};
+        const T0: u64 = 1_800_000_000_000;
+        let cat = crate::tier::Catalog::parse(include_str!("../../../catalog/catalog.json"), &["/Users/alice".to_string()]).unwrap();
+        let ds: Vec<DayAcc> = (0..2).map(|i| crate::profile::model::tests::day(20261101 + i, &[("/opt/bin/usual", 501, 1.0, 50.0, 24.0)])).collect();
+        let dates: Vec<u32> = ds.iter().map(|d| d.date).collect();
+        let load = move |dt: u32| ds.iter().find(|d| d.date == dt).map(|d| d.snapshot());
+        let prof = crate::profile::model::recompute(&dates, &load, None, &|_, _, _| false, &Opts::default());
+        let mk = |pid: i32, path: &str| {
+            let mut x = p(crate::util::basename(path), path);
+            x.pid = pid;
+            x.ppid = 400;
+            x.rates = true;
+            x.footprint = 300 << 20;
+            x.start_us = (T0 - 30 * 3_600_000) * 1000;
+            x
+        };
+        let runtime = "/private/var/run/com.apple.security.cryptexd/mnt/com.apple.iPhoneOS.SimulatorRuntime-v24.1.434.0.X/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.0.simruntime/Contents/Resources/RuntimeRoot/usr/libexec/diagnosticd";
+        let app = "/Users/alice/Library/Developer/XCTestDevices/B898/data/Containers/Bundle/Application/1C90/Ficha.app/Ficha";
+        let mut t = vec![mk(50, runtime), mk(51, app), mk(52, "/opt/bin/newtool")];
+        mark_groups(&mut t, &cat, 1);
+        let cfg = Config::default();
+        let mut day = DayAcc::new(20261105, T0, 512, 0);
+        day.fold_procs(T0, 15.0, &mut t, &[], &Exclusions::default(), &|_, _, _| false);
+        day.relink(&|path: &str, uid: u32| prof.find(path, uid));
+        let mut obs = crate::checks::profile::eval(T0, &mut t, &mut day, &prof, &cfg, &[], 0);
+        assert!(obs.iter().any(|o| o.check == "new_program" && o.pid == 50), "the profile check alone would call it new: {obs:?}");
+        let known = KnownServices::default();
+        obs.extend(ProcChecks::default().eval(T0, &mut t, &cfg, &ProcCtx { known: &known, job_pids: &HashSet::new(), self_pid: 0 }));
+        let obs = drop_grouped_info(obs, &t);
+        let who = |check: &str| obs.iter().filter(|o| o.check == check).map(|o| o.pid).collect::<Vec<_>>();
+        assert_eq!(who("new_program"), vec![52], "{obs:?}");
+        assert_eq!(who("long_running"), vec![52], "{obs:?}");
+        // Another check about a grouped process is kept.
+        let mut other = crate::findings::Observation::new("hog", "diagnosticd", crate::findings::Level::Warning, "x".into());
+        other.pid = 50;
+        other.start_us = t[0].start_us;
+        assert_eq!(drop_grouped_info(vec![other], &t).len(), 1);
     }
 }

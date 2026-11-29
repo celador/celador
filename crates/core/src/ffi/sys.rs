@@ -423,6 +423,18 @@ pub fn thread_cpu_ns() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
+/// Page faults of this process that needed I/O (`ru_majflt`): its own
+/// pages read back in from disk or swap.
+pub fn self_pageins() -> u64 {
+    // SAFETY: zeroed rusage is a valid out-parameter for getrusage.
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid rusage pointer.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } != 0 {
+        return 0;
+    }
+    ru.ru_majflt.max(0) as u64
+}
+
 /// CPU time (user + system) of every child this process has reaped, ns.
 pub fn children_cpu_ns() -> u64 {
     // SAFETY: zeroed rusage is a valid out-parameter for getrusage.

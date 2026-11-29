@@ -19,6 +19,18 @@
 //! folders, or not). The first matching entry wins, so
 //! specific entries go before broad rules. Unknown keys are refused, so a
 //! typo never silently does nothing.
+//!
+//! `group` (optional) names a set of processes that are one thing to the
+//! owner (`"iOS Simulator (Xcode)"`): every process whose path matches one
+//! of the entry's `path` patterns belongs to it. A grouped process gets no
+//! per-process new-program or long-running info; the idle-holder rule
+//! judges the group as one. Entries with the same `group` share it.
+//!
+//! `model_server` (optional) names a local language-model server
+//! (`"Ollama"`, `"MLX LM"`): a running process whose path matches one of
+//! the entry's `path` patterns is that server, and so is an interpreter
+//! whose command (the interpreter as started, or the script it runs) does. While memory pressure is normal it opens no hog
+//! and no leak finding (a loaded model holds its memory by design).
 
 use super::{Item, Tier};
 use crate::json::{self, J};
@@ -75,6 +87,10 @@ pub struct Entry {
     pub always_used: bool,
     pub iffy_when: Vec<Cond>,
     pub wtf_when: Vec<Cond>,
+    /// The process group this entry's paths belong to (`group`).
+    pub group: Option<String>,
+    /// The local model server this entry's paths are (`model_server`).
+    pub model_server: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -164,7 +180,7 @@ impl Catalog {
             let J::Object(m) = e else { return Err(format!("entries[{i}] is not an object")) };
             let id = json::get_str(e, "id").filter(|s| !s.is_empty()).ok_or(format!("entries[{i}]: missing `id`"))?.to_string();
             for k in m.keys() {
-                if !matches!(k.as_str(), "id" | "what" | "why" | "tier" | "match" | "app" | "always_used" | "iffy_when" | "wtf_when" | "comment") {
+                if !matches!(k.as_str(), "id" | "what" | "why" | "tier" | "match" | "app" | "always_used" | "iffy_when" | "wtf_when" | "group" | "model_server" | "comment") {
                     return Err(format!("entry `{id}`: unknown key `{k}`"));
                 }
             }
@@ -185,6 +201,22 @@ impl Catalog {
                 Some(_) => return Err(format!("entry `{id}`: always_used is true or false")),
             };
             let app = json::get_str(e, "app").map(String::from);
+            let group = match json::get(e, "group") {
+                None => None,
+                Some(J::String(g)) if !g.trim().is_empty() => Some(g.trim().to_string()),
+                Some(_) => return Err(format!("entry `{id}`: group is a non-empty string")),
+            };
+            if group.is_some() && matchers.iter().all(|m| m.path.is_empty()) {
+                return Err(format!("entry `{id}`: a group is matched by path; give the entry a `path` matcher"));
+            }
+            let model_server = match json::get(e, "model_server") {
+                None => None,
+                Some(J::String(g)) if !g.trim().is_empty() => Some(g.trim().to_string()),
+                Some(_) => return Err(format!("entry `{id}`: model_server is a non-empty string (the server's name)")),
+            };
+            if model_server.is_some() && matchers.iter().all(|m| m.path.is_empty()) {
+                return Err(format!("entry `{id}`: a model server is matched by path; give the entry a `path` matcher"));
+            }
             if app.as_deref().is_some_and(|a| !a.starts_with('/') && !a.starts_with("~/")) {
                 return Err(format!("entry `{id}`: `app` is an absolute path"));
             }
@@ -198,6 +230,8 @@ impl Catalog {
                 matchers,
                 app,
                 always_used,
+                group,
+                model_server,
             });
         }
         Ok(cat)
@@ -212,6 +246,23 @@ impl Catalog {
         self.entries.iter().find(|e| e.matchers.iter().any(|m| m.matches(it)))
     }
 
+    /// The group a running program belongs to, by its path alone (the
+    /// first entry with a `group` one of whose `path` patterns matches).
+    pub fn group_of(&self, path: &str) -> Option<&str> {
+        if path.is_empty() {
+            return None;
+        }
+        self.entries.iter().filter(|e| e.group.is_some()).find(|e| e.matchers.iter().any(|m| any(&m.path, path))).and_then(|e| e.group.as_deref())
+    }
+
+    /// The local model server a running program is (`model_server`), by
+    /// its path or, for an interpreter, `words` from its command (as
+    /// started: uv's `…/tools/mlx-lm/bin/python`, and the script it runs).
+    pub fn model_server_of(&self, path: &str, words: &[&str]) -> Option<&str> {
+        let hit = |e: &&Entry| e.matchers.iter().any(|m| std::iter::once(path).chain(words.iter().copied()).any(|w| !w.is_empty() && any(&m.path, w)));
+        self.entries.iter().filter(|e| e.model_server.is_some()).find(hit).and_then(|e| e.model_server.as_deref())
+    }
+
     pub fn index_of(&self, it: &Item) -> Option<usize> {
         self.entries.iter().position(|e| e.matchers.iter().any(|m| m.matches(it)))
     }
@@ -224,7 +275,7 @@ fn any(pats: &[String], text: &str) -> bool {
 impl Matcher {
     pub fn matches(&self, it: &Item) -> bool {
         let sign = it.signing.as_ref();
-        if !self.team.is_empty() && !sign.is_some_and(|s| !s.team.is_empty() && self.team.iter().any(|t| *t == s.team)) {
+        if !self.team.is_empty() && !sign.is_some_and(|s| !s.team.is_empty() && self.team.contains(&s.team)) {
             return false;
         }
         if !self.ident.is_empty() && !sign.is_some_and(|s| !s.ident.is_empty() && any(&self.ident, &s.ident)) {
@@ -242,7 +293,7 @@ impl Matcher {
         if !self.name.is_empty() && !any(&self.name, &it.name) {
             return false;
         }
-        if !self.user.is_empty() && !self.user.iter().any(|u| *u == it.user) {
+        if !self.user.is_empty() && !self.user.contains(&it.user) {
             return false;
         }
         if let Some(a) = self.apple {
@@ -340,5 +391,64 @@ mod tests {
         // A team matcher never matches an item whose signature is unknown.
         let c2 = Catalog::parse(r#"{"entries":[{"id":"t","what":"t","tier":"iffy","match":{"team":"ABC"}}]}"#, &h).unwrap();
         assert!(c2.find(&it, &h).is_none());
+    }
+
+    #[test]
+    fn the_ios_simulator_is_one_group_by_path() {
+        let h = vec!["/Users/alice".to_string()];
+        let c = Catalog::parse(include_str!("../../../../catalog/catalog.json"), &h).unwrap();
+        let sim = Some("iOS Simulator (Xcode)");
+        // Paths seen on this Mac (celador status, 2026-11-20).
+        for path in [
+            "/private/var/run/com.apple.security.cryptexd/mnt/com.apple.iPhoneOS.SimulatorRuntime-v24.1.434.0.VRNUx4/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.0.simruntime/Contents/Resources/RuntimeRoot/usr/libexec/diagnosticd",
+            "/Library/Developer/CoreSimulator/Volumes/iOS_23F77/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 26.5.simruntime/Contents/Resources/RuntimeRoot/System/Library/Frameworks/StoreKit.framework/Support/storekitd",
+            "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/SimRenderingServices.simdeviceio/Contents/XPCServices/SimMetalHost.xpc/Contents/MacOS/SimMetalHost",
+            "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/XPCServices/com.apple.CoreSimulator.CoreSimulatorService.xpc/Contents/MacOS/com.apple.CoreSimulator.CoreSimulatorService",
+            "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Resources/Platforms/iphoneos/usr/libexec/dtdeviceinfod",
+            "/Library/Developer/PrivateFrameworks/CoreDevice.framework/Versions/A/XPCServices/CoreDeviceService.xpc/Contents/MacOS/CoreDeviceService",
+            "/Users/alice/Library/Developer/XCTestDevices/B8989BE1/data/Containers/Bundle/Application/1C90A421/Ficha.app/Ficha",
+            "/Users/bob/Library/Developer/CoreSimulator/Devices/0A1B/data/Containers/Bundle/Application/2C3D/Ficha.app/Ficha",
+            "/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app/Contents/MacOS/Simulator",
+        ] {
+            assert_eq!(c.group_of(path), sim, "{path}");
+        }
+        for path in ["/Applications/Xcode.app/Contents/MacOS/Xcode", "/Users/alice/.local/share/claude/versions/2.1.328", "/usr/libexec/diagnosticd", ""] {
+            assert_eq!(c.group_of(path), None, "{path}");
+        }
+        // Tiers are unchanged where Apple's own entries come first.
+        let it = Item { path: "/Users/alice/Library/Developer/XCTestDevices/B/data/Ficha.app/Ficha".into(), name: "Ficha".into(), ..Default::default() };
+        assert_eq!(c.find(&it, &h).unwrap().id, "simulator-apps");
+        // A group needs a path matcher and is a string.
+        for bad in [
+            r#"{"entries":[{"id":"a","what":"x","tier":"typical","group":"G","match":{"name":"a"}}]}"#,
+            r#"{"entries":[{"id":"a","what":"x","tier":"typical","group":true,"match":{"path":"/a/*"}}]}"#,
+            r#"{"entries":[{"id":"a","what":"x","tier":"typical","group":" ","match":{"path":"/a/*"}}]}"#,
+        ] {
+            assert!(Catalog::parse(bad, &h).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn local_model_servers_are_named_by_their_catalog_entry() {
+        let h = vec!["/Users/alice".to_string()];
+        let c = Catalog::parse(include_str!("../../../../catalog/catalog.json"), &h).unwrap();
+        // Paths seen on this Mac (events.log, 2026-11-20).
+        assert_eq!(c.model_server_of("/Applications/Ollama.app/Contents/Resources/llama-server", &[]), Some("Ollama"));
+        assert_eq!(c.model_server_of("/Applications/Ollama.app/Contents/Resources/ollama", &[]), Some("Ollama"));
+        assert_eq!(c.model_server_of("/opt/homebrew/Cellar/ollama/0.13.0/bin/ollama", &[]), Some("Ollama"));
+        // mlx_lm.server runs in uv's Python: matched by its command.
+        let py = "/Users/alice/.local/share/uv/python/cpython-3.14.0-macos-aarch64-none/bin/python3.14";
+        assert_eq!(c.model_server_of(py, &[]), None);
+        assert_eq!(c.model_server_of(py, &["/Users/alice/.local/share/uv/tools/mlx-lm/bin/python", "/Users/alice/.local/bin/mlx_lm.server"]), Some("MLX LM"));
+        assert_eq!(c.model_server_of("/opt/homebrew/bin/node", &["node", "/opt/app/server.js"]), None);
+        assert_eq!(c.model_server_of("", &[]), None);
+        // A model server needs a path matcher and is a non-empty string.
+        for bad in [
+            r#"{"entries":[{"id":"a","what":"x","tier":"typical","model_server":"M","match":{"team":"ABC"}}]}"#,
+            r#"{"entries":[{"id":"a","what":"x","tier":"typical","model_server":true,"match":{"path":"/a/*"}}]}"#,
+            r#"{"entries":[{"id":"a","what":"x","tier":"typical","model_server":" ","match":{"path":"/a/*"}}]}"#,
+        ] {
+            assert!(Catalog::parse(bad, &h).is_err(), "{bad}");
+        }
     }
 }

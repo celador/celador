@@ -6,3 +6,6 @@ publish = false
 
 # Dev-only helper for live tests: burns CPU, grows memory, or sleeps.
 [dependencies]
+
+[lints]
+workspace = true

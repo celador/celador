@@ -10,6 +10,24 @@ edition = "2021"
 libc = "0.2"
 tinyjson = "2.5"
 
+# Lints the code base uses on purpose (`cargo clippy --all-targets -- -D
+# warnings` is a gate):
+[workspace.lints.clippy]
+# `!(x > 0.0)` also rejects NaN; that is why it is written that way.
+neg_cmp_op_on_partial_ord = "allow"
+# Tests change one field of a default config or sample.
+field_reassign_with_default = "allow"
+# Report kinds and rules are listed one per branch, for reading.
+if_same_then_else = "allow"
+# Keys like (path, uid) tuples and plain argument lists read better inline.
+type_complexity = "allow"
+too_many_arguments = "allow"
+needless_range_loop = "allow"
+# The worker queues' messages are moved once each; boxing buys nothing.
+large_enum_variant = "allow"
+# `to_json(&self)` on small Copy stats, like every other to_json here.
+wrong_self_convention = "allow"
+
 [profile.release]
 opt-level = 3
 lto = true

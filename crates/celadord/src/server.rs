@@ -309,7 +309,10 @@ impl Daemon {
                 let min = Level::parse(&min).ok_or("level: debug, info, warning or error")?;
                 return self.query(fd, id, Query::Events { since_s, min, limit });
             }
-            Cmd::Top { since_s } => return self.query(fd, id, Query::Top { since_s }),
+            Cmd::Top { since_s } => {
+                let groups = self.share_groups(now);
+                return self.query(fd, id, Query::Top { since_s, groups });
+            }
             Cmd::Record { since_s, md } => {
                 let open = self.store.sorted_open().into_iter().cloned().collect();
                 return self.query(fd, id, Query::Record { since_s, md, open });
@@ -361,8 +364,8 @@ impl Daemon {
                 return self.query(fd, id, q);
             }
             Cmd::Chronic => self.chronic_json(),
-            Cmd::Inventory { tier } => {
-                self.tier_start(Some((fd, id.clone(), tier.as_deref().and_then(celador_core::tier::Tier::parse))));
+            Cmd::Inventory { tier, per_tier } => {
+                self.tier_start(Some((fd, id.clone(), (tier.as_deref().and_then(celador_core::tier::Tier::parse), per_tier.map(|n| n as usize)))));
                 return Ok(None);
             }
             Cmd::Recheck { id: fid } => self.recheck(uid, &fid)?,
@@ -615,7 +618,7 @@ impl Daemon {
         let mut by_cpu: Vec<&celador_core::sample::Proc> = table.iter().filter(|p| !p.restricted).collect();
         by_cpu.sort_by(|a, b| b.cpu_pct.partial_cmp(&a.cpu_pct).unwrap_or(std::cmp::Ordering::Equal));
         let mut by_mem = by_cpu.clone();
-        by_mem.sort_by(|a, b| b.footprint.cmp(&a.footprint));
+        by_mem.sort_by_key(|a| std::cmp::Reverse(a.footprint));
         let pj = |p: &&celador_core::sample::Proc| {
             json::obj(vec![
                 ("pid", json::i(p.pid as i64)),
@@ -626,6 +629,8 @@ impl Daemon {
             ])
         };
         let opt_u = |v: Option<u64>| v.map(json::u).unwrap_or(J::Null);
+        let measured: Vec<f64> = table.iter().filter(|p| p.rates && !p.restricted).map(|p| p.cpu_pct).collect();
+        let cpu_pct = (!measured.is_empty() && s.ncpu > 0).then(|| measured.iter().sum::<f64>() / s.ncpu as f64);
         let me = celador_core::ffi::proc::rusage(self.self_pid, sys::timebase()).unwrap_or_default();
         let health = self.health.reasons(now, &self.cfg);
         let worst = self.store.open.iter().filter(|f| !f.snoozed(now) && f.check != "celador_health").map(|f| f.level).max();
@@ -676,6 +681,16 @@ impl Daemon {
                     ("disk_free_pct", s.disk_free_pct().map(|d| json::n((d * 10.0).round() / 10.0)).unwrap_or(J::Null)),
                     ("mem_used", opt_u(s.mem_used)),
                     ("mem_total", json::u(s.mem_total)),
+                    // For the panel's tiles: CPU in use now (every readable
+                    // process with a measured rate, as a percent of all
+                    // cores), free disk in bytes, power source, Low Power Mode.
+                    ("cpu_pct", cpu_pct.map(|c| json::n((c * 10.0).round() / 10.0)).unwrap_or(J::Null)),
+                    ("disk_free", opt_u(s.disk_free)),
+                    ("power", match s.power {
+                        Some(_) => json::s(celador_core::ffi::power::source_name(s.power)),
+                        None => J::Null,
+                    }),
+                    ("low_power", s.low_power.map(json::b).unwrap_or(J::Null)),
                 ]),
             ),
             ("counts", json::obj(vec![("error", json::u(count(Level::Error))), ("warning", json::u(count(Level::Warning))), ("info", json::u(count(Level::Info)))])),
@@ -694,6 +709,9 @@ impl Daemon {
                     ("state", json::s(self.emergency.phase.name())),
                     ("signals", json::strs(&sig.text)),
                     ("unavailable", json::strs(&sig.unavailable)),
+                    // While a hang is suspected or confirmed: who holds the
+                    // pressured resource ("Top memory: …").
+                    ("top", self.emergency_top.as_ref().filter(|x| !x.1.is_empty()).map(|(r, w)| json::s(&celador_core::who::detail(w, *r))).unwrap_or(J::Null)),
                     ("summary", if self.emergency.incident.is_some() { json::s(&self.emergency.summary()) } else { J::Null }),
                     ("injected", json::b(self.emergency.injected.any())),
                 ]),

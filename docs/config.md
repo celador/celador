@@ -24,7 +24,10 @@ the daemon picks the change up within a few seconds, no restart. Dotted names wo
 | `disk_path` | string | `"/"` | The boot volume (statfs of "/"). |
 | `disk_error_pct` | f64 | `10.0` | Free disk on the boot volume below this: error. |
 | `disk_warn_pct` | f64 | `15.0` | Free disk below this: warning (and swap growth while below it is an error). |
+| `disk_clear_points` | f64 | `2.0` | Hysteresis: free disk reported low (warning or error) stays reported until it is this many points above the level that opened it, so a volume hovering at 15.0% opens one finding, not one an hour. |
 | `pressure_warn_s` | u64 | `300` | Memory pressure at warn for this long: warning. |
+| `thermal_open_s` | u64 | `120` | Thermal pressure serious or critical opens a finding only after it has lasted this long. |
+| `thermal_close_s` | u64 | `300` | A thermal finding stays open until the pressure has been below serious for this long. |
 | `gateway_enabled` | bool | `true` | Run the Hermes gateway check. |
 | `gateway_port` | u64 | `8642` | The gateway's own HTTP endpoint (its API server). 127.0.0.1:9119 is the dashboard, a different process. |
 | `gateway_path` | string | `"/health"` | Path of the gateway's HTTP status request. |
@@ -39,6 +42,7 @@ the daemon picks the change up within a few seconds, no restart. Dotted names wo
 | `load_warn_s` | u64 | `120` | High load for this long: info, or a warning with memory pressure. |
 | `runaway_cpu_pct` | f64 | `80.0` | Runaway CPU: one process above this share of one core... |
 | `runaway_s` | u64 | `600` | ...for this long. |
+| `runaway_cpu_clear_pct` | f64 | `60.0` | Hysteresis: once a runaway is reported, it stays until the process drops under this share of one core (it opens above `runaway_cpu_pct`). |
 | `hog_mb` | u64 | `6144` | Memory hog: one process above this footprint. |
 | `vm_margin_mb` | u64 | `1024` | A VM's process is judged against its VM's configured guest memory plus this margin (colima/Lima `memory:`, Docker Desktop's setting). |
 | `leak_mb_per_hour` | f64 | `1024.0` | Leak: steady growth faster than this... |
@@ -50,6 +54,7 @@ the daemon picks the change up within a few seconds, no restart. Dotted names wo
 | `restart_loop_window_s` | u64 | `600` | ...within this window. |
 | `launchd_fail_s` | u64 | `120` | A launchd job failing and relaunching for this long: crash-loop warning. |
 | `launchd_stable_s` | u64 | `600` | A failing job that has run with the same pid this long is left alone. Also the window in which launchd must have started a failing job at least twice (its run counter, or two new pids) for a loop. |
+| `launchd_important_labels` | strings | `["com.apple.WindowServer", "com.apple.loginwindow", "com.apple.mDNSResponder", "com.apple.configd", "com.apple.opendirectoryd", "com.apple.securityd", "com.apple.coreservicesd", "com.apple.logd", "com.apple.notifyd", "com.apple.powerd", "com.apple.syslogd", "com.apple.kernelmanagerd"]` | An Apple job (com.apple.*, from /System) relaunching after a SIGHUP is launchd reloading it, so its loop is info. These labels stay a warning. |
 | `leftover_age_s` | u64 | `14400` | Leftover dev processes: tool processes older than this that nothing owns. |
 | `leftover_min_mb` | u64 | `250` | Leftover resource floor: over this much memory, or over this share of one core averaged over the last hour. |
 | `leftover_cpu_pct` | f64 | `2.0` | Leftover resource floor: CPU averaged over the last hour (or `leftover_min_mb` memory). |
@@ -96,6 +101,8 @@ the daemon picks the change up within a few seconds, no restart. Dotted names wo
 | `new_program_cpu_pct` | f64 | `2.0` |  |
 | `new_program_mb` | u64 | `250` |  |
 | `new_item_ttl_s` | u64 | `86400` | A startup item or launchd job that wasn't there yesterday: a warning for this long after it appears. |
+| `quiet_period_s` | u64 | `1800` | Quiet period: a finding of `quiet_checks` that closed by itself less than this long ago and is observed again continues (same id, first seen kept, an "again" count) instead of opening a new one. |
+| `quiet_checks` | strings | `["thermal", "runaway_cpu", "unusual_cpu", "launchd_loop", "restart_loop"]` | The checks the quiet period applies to. |
 | `crash_info_ttl_s` | u64 | `3600` | How long a single-crash info finding stays open. |
 | `report_error_ttl_s` | u64 | `86400` | How long a report-based error (panic, hang, Jetsam, unclean end) stays open. |
 | `emergency_ttl_s` | u64 | `86400` | How long an emergency error finding stays open after the incident. |
@@ -140,6 +147,7 @@ the daemon picks the change up within a few seconds, no restart. Dotted names wo
 | `log_max_behind` | u64 | `16777216` | A log further behind than this is skipped to its end (counted as a log storm). |
 | `io_queue` | u64 | `256` | I/O thread queue length; when full, work is dropped and counted. |
 | `degraded_sample_ms` | u64 | `50` | A process sample slower than this (p95) marks Celador degraded. |
+| `proc_budget_ms` | u64 | `1000` | Wall-clock budget of one process-table pass, ms (0: none). On a starved Mac the pass stops there; processes not reached keep their last reading and are read first next pass (rotation by pid), so the loop keeps its cadence and the emergency signals stay on time. |
 | `degraded_self_late_ms` | u64 | `3000` | Self-caused timer lateness above this marks Celador degraded. |
 | `ignores` | strings | `["*|kernel_task|*|*", "runaway_cpu|WindowServer|*|*|duration_lt_min:30", "*|mds|*|*|uptime_lt_min:45", "*|mds_stores|*|*|uptime_lt_min:45", "*|mdworker*|*|*|uptime_lt_min:45", "*|corespotlightd|*|*|uptime_lt_min:45", "*|backupd|*|*|while_running:backupd", "*|backupd-helper|*|*|while_running:backupd"]` | Ignore rules: "check/program/user/label[/condition]", `*` matches anything. Conditions: uptime_lt_min:N, while_running:NAME, duration_lt_min:N. |
 | `jetsam_memory_reasons` | strings | `["low-swap", "vm-pageshortage", "vm-thrashing", "fc-thrashing", "vnode-limit", "zone-map-exhaustion", "vm-compressor-space-shortage"]` | JetsamEvent kill reasons (`processes[].reason`) that mean the system ran short of memory: a report with at least one is the error and the emergency's reports signal. Any other reason (on this Mac: per-process-limit, idle-exit) is info. per-process-limit and idle-exit may not be listed. |

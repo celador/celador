@@ -20,6 +20,11 @@ pub enum Action {
     Act { finding: String, action: String, arg: String },
     ResumeGroup(String),
     ForceQuitGroup(String),
+    /// `force_quit {pid, start_us}`: one process of the hero's top
+    /// contributor group (the panel's "Force quit <group>…"). `finding` is
+    /// the hero finding (its result shows in the hero), `what` names the
+    /// process ("llama-server (pid 1200)").
+    ForceQuit { pid: i64, start_us: u64, finding: String, what: String },
     AskClaude(String),
     FixClaude(String),
     ReviewClaude,
@@ -470,8 +475,11 @@ fn inventory_node(v: &View) -> Node {
                 let rows: Vec<&&J> = items.iter().filter(|i| s(i, "tier") == key).collect();
                 let n = json::get_u64(&counts, key).unwrap_or(rows.len() as u64);
                 let mut tk: Vec<Node> = rows.iter().take(INVENTORY_ROWS).map(|i| inventory_item(i)).collect();
-                if rows.len() > INVENTORY_ROWS {
-                    tk.push(line(&format!("…and {} more: celador inventory --tier {key}", rows.len() - INVENTORY_ROWS)));
+                // All the tier's rows, also when the daemon sent only the
+                // first 25 (`per_tier`; its `row_counts` has the rest).
+                let all_rows = json::get(inv, "row_counts").and_then(|c| json::get_u64(c, key)).map(|r| r as usize).unwrap_or(rows.len()).max(rows.len());
+                if all_rows > INVENTORY_ROWS {
+                    tk.push(line(&format!("…and {} more: celador inventory --tier {key}", all_rows - INVENTORY_ROWS)));
                 } else if rows.is_empty() && n > 0 {
                     tk.push(line(&format!("{n} items: celador inventory --tier {key}")));
                 }
@@ -577,6 +585,9 @@ pub fn build(v: &View) -> Vec<Node> {
     let mut ek: Vec<Node> = signals.iter().map(|x| line(x)).collect();
     if !unavailable.is_empty() {
         ek.push(line(&format!("Unavailable: {}", unavailable.join(", "))));
+    }
+    if let Some(t) = json::get_str(&em, "top") {
+        ek.push(line(t));
     }
     if json::get_bool(&em, "injected") == Some(true) {
         ek.push(line("(test: injected signals)"));
@@ -738,6 +749,8 @@ pub fn icon_of(state: Option<&J>, connected: bool) -> &'static str {
         Some(_) => "plain",
     }
 }
+
+pub mod panel;
 
 #[cfg(test)]
 mod tests;

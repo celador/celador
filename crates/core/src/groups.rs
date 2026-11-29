@@ -72,9 +72,10 @@ fn app_name(path: &str) -> Option<&str> {
     Some(&path[start..i])
 }
 
-/// Group name: the app the owner belongs to, else the owner's name.
+/// Group name: the app the owner belongs to, else the owner's name (a
+/// file named only by its version is named after its folder).
 pub fn owner_name(p: &Proc) -> String {
-    app_name(&p.path).map(String::from).unwrap_or_else(|| p.name.to_string())
+    app_name(&p.path).map(String::from).unwrap_or_else(|| crate::util::program_name(&p.name, &p.path).to_string())
 }
 
 fn memory_growth(p: &Proc) -> u64 {
@@ -252,8 +253,23 @@ pub fn build(table: &[Proc], cfg: &Config, policy: &KillPolicy, now_ms: u64) -> 
 pub fn idle_holders(table: &[Proc], groups: &[Group], cfg: &Config, now_ms: u64, mem_total: u64, job_label: &dyn Fn(i32) -> Option<String>) -> Vec<crate::findings::Observation> {
     use crate::findings::{Level, Observation};
     let floor = crate::emergency::mem_floor(cfg, mem_total);
-    let mut out = Vec::new();
+    // A catalog group (the iOS Simulator: its runtime's daemons, its apps,
+    // CoreSimulator's services, in many coalitions) is judged as one.
+    let mut merged: Vec<Group> = Vec::new();
+    let mut by_name: HashMap<std::sync::Arc<str>, usize> = HashMap::new();
     for g in groups {
+        let Some(name) = table[g.owner].st.group.clone() else { continue };
+        let k = *by_name.entry(name.clone()).or_insert_with(|| {
+            merged.push(Group { key: format!("catalog:{name}"), how: "catalog group", name: name.to_string(), members: vec![], signal: vec![], mem: 0, cpu: 0.0, growth: 0, ..g.clone() });
+            merged.len() - 1
+        });
+        let m = &mut merged[k];
+        m.members.extend_from_slice(&g.members);
+        m.mem += g.mem;
+    }
+    let mut out = Vec::new();
+    for g in groups.iter().filter(|g| table[g.owner].st.group.is_none()).chain(merged.iter()) {
+        let catalog = g.how == "catalog group";
         if g.mem < floor {
             continue;
         }
@@ -277,10 +293,10 @@ pub fn idle_holders(table: &[Proc], groups: &[Group], cfg: &Config, now_ms: u64,
             continue;
         }
         let o = &table[g.owner];
-        let label = job_label(o.pid);
+        let label = if catalog { None } else { job_label(o.pid) };
         let mut ob = Observation::new(
             "idle_holder",
-            &o.name,
+            if catalog { &g.name } else { &o.name },
             Level::Info,
             format!("{} holds {} and has been idle since {}", g.name, crate::util::fmt_bytes(g.mem), crate::util::fmt_time(since as u64 * 1000)),
         )
@@ -466,5 +482,36 @@ mod tests {
         assert!(o[0].title.starts_with("python3.14 holds 18.7 GB and has been idle since"), "{}", o[0].title);
         assert_eq!(o[0].label, "ai.elier.mlx");
         assert!(o[0].actions.contains(&"disable"));
+    }
+
+    #[test]
+    fn a_catalog_group_is_one_idle_holder_line() {
+        let cfg = Config::default();
+        let now = 1_800_000_000_000u64;
+        let day_ago = (now / 1000) as u32 - 90_000;
+        let sim: Arc<str> = Arc::from("iOS Simulator (Xcode)");
+        // Three simulator processes in three coalitions, 1.5 GB each: one line.
+        let mut t: Vec<Proc> = (0..3)
+            .map(|k| {
+                let mut x = p(800 + k, 1, &format!("sim{k}"), &format!("/Library/Developer/PrivateFrameworks/CoreSimulator.framework/x/sim{k}"), Some(80 + k as u64), 1.5);
+                x.st.cpu_da = (day_ago, 0);
+                x.st.group = Some(sim.clone());
+                x
+            })
+            .collect();
+        t.sort_by_key(|x| x.pid);
+        let g = build(&t, &cfg, &policy(), now);
+        assert_eq!(g.len(), 3);
+        let o = idle_holders(&t, &g, &cfg, now, 64 * GB, &|_| Some("com.example".to_string()));
+        assert_eq!(o.len(), 1, "{o:?}");
+        assert!(o[0].title.starts_with("iOS Simulator (Xcode) holds 4.5 GB and has been idle since"), "{}", o[0].title);
+        assert_eq!(o[0].program, "iOS Simulator (Xcode)");
+        assert!(o[0].label.is_empty() && !o[0].actions.contains(&"disable"));
+        // Under the floor together: nothing.
+        for x in t.iter_mut() {
+            x.footprint = 100 << 20;
+        }
+        let g = build(&t, &cfg, &policy(), now);
+        assert!(idle_holders(&t, &g, &cfg, now, 64 * GB, &|_| None).is_empty());
     }
 }

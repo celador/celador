@@ -11,6 +11,19 @@
 //! is not a loop, and neither is a failing job that has been running
 //! steadily. A job an open tier finding already covers (WTF: its program is
 //! missing) gets no second finding: the tier finding is the one that stays.
+//!
+//! A job killed with SIGKILL may not have failed at all: macOS's jetsam
+//! stops idle on-demand daemons to reclaim memory (`last exit reason =
+//! JETSAM_REASON_MEMORY_IDLE_EXIT` in `launchctl print`), and launchd
+//! starts them again on the next request. That churn is the system working
+//! as designed, so a SIGKILL is only a failure once launchd's exit reason
+//! has been read and it isn't an idle exit (or it couldn't be read).
+//!
+//! An Apple job (a `com.apple.` label from /System, which isn't in the
+//! scanned launchd folders) that exits on SIGHUP is being told to reload:
+//! `com.apple.mDNSResponderHelper.reloaded` does this on every network
+//! change. Its loop is info, unless the label is in
+//! `launchd_important_labels`.
 
 use crate::config::Config;
 use crate::ffi::launch::Job;
@@ -40,6 +53,11 @@ struct JobState {
     awaiting: bool,
     /// First run-counter read of this failing stretch.
     polled_since: u64,
+    /// For a SIGKILL: whether launchd said the last exit was jetsam's idle
+    /// exit. None until first read; the last answer holds until the next.
+    idle_exit: Option<bool>,
+    /// The pid changed (a new exit) since the reason was last read.
+    reason_stale: bool,
 }
 
 impl JobState {
@@ -61,13 +79,47 @@ pub struct JobChecks {
 /// `runs = N` from `launchctl print <domain>/<label>` (the job's own block,
 /// not a nested one).
 pub fn parse_runs(text: &str) -> Option<u64> {
+    own_field(text, "runs = ")?.parse().ok()
+}
+
+/// `last exit reason = X` from `launchctl print` (the job's own block).
+pub fn parse_exit_reason(text: &str) -> Option<String> {
+    own_field(text, "last exit reason = ").filter(|r| !r.is_empty()).map(str::to_string)
+}
+
+/// jetsam stopped the job because it was idle: not a failure.
+pub fn is_idle_exit(reason: &str) -> bool {
+    reason.starts_with("JETSAM_REASON_MEMORY_IDLE_EXIT")
+}
+
+fn own_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines().find_map(|l| {
         let t = l.strip_prefix('\t')?;
         if t.starts_with('\t') {
             return None;
         }
-        t.strip_prefix("runs = ")?.trim().parse().ok()
+        Some(t.strip_prefix(key)?.trim())
     })
+}
+
+/// A wait status that is a SIGKILL (jetsam's only way to stop a process).
+fn is_sigkill(status: i64) -> bool {
+    status as i32 & 0x7f == 9
+}
+
+/// A wait status that is a SIGHUP (a reload request).
+fn is_sighup(status: i64) -> bool {
+    status as i32 & 0x7f == 1
+}
+
+/// An Apple job reloading on SIGHUP: a `com.apple.` label with no plist in
+/// the scanned folders (Apple's own live under /System) or a plist under
+/// /System, and not one of the important labels.
+fn apple_reload(label: &str, status: i64, item: Option<&LaunchItem>, cfg: &Config) -> bool {
+    is_sighup(status)
+        && label.starts_with("com.apple.")
+        && item.is_none_or(|i| i.plist.starts_with("/System/"))
+        && !cfg.launchd_important_labels.iter().any(|l| l == label)
 }
 
 impl JobChecks {
@@ -91,6 +143,7 @@ impl JobChecks {
                 }
                 s.pid = j.pid;
                 s.pid_since = now;
+                s.reason_stale = true;
             }
             if covered.contains(&j.label) {
                 continue;
@@ -104,8 +157,15 @@ impl JobChecks {
             let pid_relaunches = s.changes >= 2 && now.saturating_sub(s.last_change) < window_ms;
             let runs = s.runs_in(now, window_ms);
             // Ask for launchd's run counter while the pids alone don't show it.
-            if !pid_relaunches && (keepalive || s.changes >= 1) && !s.awaiting && s.next_poll <= now && self.polls.len() < POLLS_PER_EVAL {
+            // And for a SIGKILL, launchd's exit reason (one read per exit).
+            let need_reason = is_sigkill(j.last_exit) && (s.idle_exit.is_none() || s.reason_stale);
+            let want_runs = !pid_relaunches && (keepalive || s.changes >= 1) && s.next_poll <= now;
+            if (want_runs || need_reason) && !s.awaiting && self.polls.len() < POLLS_PER_EVAL {
                 self.polls.push(j.label.clone());
+            }
+            // jetsam's idle exits (or a SIGKILL never yet explained) aren't failures.
+            if is_sigkill(j.last_exit) && s.idle_exit != Some(false) {
+                continue;
             }
             let failing_for = now.saturating_sub(s.fail_since) / 1000;
             if failing_for < cfg.launchd_fail_s || !(pid_relaunches || runs >= 2) {
@@ -113,16 +173,15 @@ impl JobChecks {
             }
             let program = item.map(|i| basename(&i.program).to_string()).filter(|p| !p.is_empty()).unwrap_or_else(|| j.label.clone());
             let how = if runs >= 2 { format!("launchd started it {runs} times in the last {}", fmt_duration(cfg.launchd_stable_s)) } else { format!("{} new pids, the last {} ago", s.changes, fmt_duration(now.saturating_sub(s.last_change) / 1000)) };
-            let mut o = Observation::new(
-                "launchd_loop",
-                &program,
-                Level::Warning,
-                format!("launchd job {} keeps failing ({})", j.label, describe_status(j.last_exit)),
-            )
-            .label(&j.label)
-            .lasting(failing_for)
-            .action("disable")
-            .detail(format!(
+            let reload = apple_reload(&j.label, j.last_exit, item, cfg);
+            let (level, what) = if reload { (Level::Info, "keeps relaunching after a reload") } else { (Level::Warning, "keeps failing") };
+            let mut o = Observation::new("launchd_loop", &program, level, format!("launchd job {} {what} ({})", j.label, describe_status(j.last_exit)))
+                .label(&j.label)
+                .lasting(failing_for);
+            if !reload {
+                o = o.action("disable");
+            }
+            o = o.detail(format!(
                 "failing for {} · {} · {} · plist {}",
                 fmt_duration(failing_for),
                 how,
@@ -168,6 +227,22 @@ impl JobChecks {
         if let Some(s) = self.st.get_mut(label) {
             s.awaiting = false;
             s.next_poll = now + SLOW_POLL_MS;
+            // Unreadable: judge a SIGKILL as a failure, as before.
+            s.idle_exit.get_or_insert(false);
+            s.reason_stale = false;
+        }
+    }
+
+    /// The answer to a run-counter read: `launchctl print` output, or None
+    /// when it failed. Records the exit reason, then the run counter.
+    pub fn set_print(&mut self, label: &str, now: u64, text: Option<&str>, cfg: &Config) {
+        if let (Some(s), Some(t)) = (self.st.get_mut(label), text) {
+            s.idle_exit = Some(parse_exit_reason(t).is_some_and(|r| is_idle_exit(&r)));
+            s.reason_stale = false;
+        }
+        match text.and_then(parse_runs) {
+            Some(n) => self.set_runs(label, now, n, cfg),
+            None => self.runs_failed(label, now),
         }
     }
 }
@@ -289,6 +364,60 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_exit_reason() {
+        // launchctl print system/com.apple.cloudd, 2026-11-19.
+        let t = "system/com.apple.cloudd = {\n\tactive count = 1\n\truns = 3\n\tlast exit reason = JETSAM_REASON_MEMORY_IDLE_EXIT\n\tlast jetsam exit details = JETSAM_REASON_MEMORY_IDLE_EXIT\n\tendpoints = {\n\t\tlast exit reason = nested\n\t}\n}\n";
+        assert_eq!(parse_exit_reason(t).as_deref(), Some("JETSAM_REASON_MEMORY_IDLE_EXIT"));
+        assert!(is_idle_exit("JETSAM_REASON_MEMORY_IDLE_EXIT"));
+        assert!(!is_idle_exit("JETSAM_REASON_MEMORY_HIGHWATER"));
+        assert_eq!(parse_exit_reason("\tlast exit code = 1\n"), None);
+    }
+
+    /// One evaluation; reads answer with `launchctl print` text.
+    fn step_print(c: &mut JobChecks, now: u64, jobs: &[Job], cfg: &Config, print: &dyn Fn(&str) -> Option<String>) -> (Vec<Observation>, usize) {
+        let o = c.eval(now, jobs, &[], cfg, &none());
+        let polls = c.take_polls();
+        for l in &polls {
+            c.set_print(l, now + 50, print(l).as_deref(), cfg);
+        }
+        (o, polls.len())
+    }
+
+    #[test]
+    fn jetsam_idle_exits_are_not_a_loop() {
+        // cloudd, dirhelper, deviceconfigurationd on 2026-11-19: on-demand
+        // daemons jetsam stopped while idle (signal 9) and launchd restarted.
+        let cfg = Config::default();
+        let mut c = JobChecks::default();
+        let idle = |_: &str| Some("system/x = {\n\truns = 3\n\tlast exit reason = JETSAM_REASON_MEMORY_IDLE_EXIT\n}\n".to_string());
+        let mut reads = 0;
+        for k in 0..40u64 {
+            let (o, n) = step_print(&mut c, k * 15_000, &[job("com.apple.cloudd", Some(100 + (k / 4) as i32), 9)], &cfg, &idle);
+            assert!(o.is_empty(), "at {} s: {:?}", k * 15, o.first().map(|x| &x.title));
+            reads += n;
+        }
+        assert!(reads >= 10, "the exit reason is read for every new pid: {reads} reads");
+    }
+
+    #[test]
+    fn other_sigkills_are_still_a_loop() {
+        let cfg = Config::default();
+        for print in [
+            Some("\truns = 3\n\tlast exit reason = JETSAM_REASON_MEMORY_HIGHWATER\n".to_string()),
+            Some("\truns = 3\n".to_string()),
+            None,
+        ] {
+            let mut c = JobChecks::default();
+            let mut last = vec![];
+            for k in 0..12u64 {
+                last = step_print(&mut c, k * 15_000, &[job("killed", Some(100 + k as i32), 9)], &cfg, &|_| print.clone()).0;
+            }
+            assert_eq!(last.len(), 1, "{print:?}");
+            assert!(last[0].title.contains("signal 9"));
+        }
+    }
+
+    #[test]
     fn steadily_running_job_with_an_old_failure_is_left_alone() {
         // e.g. cloudflared: running, last exit was an error long ago.
         let cfg = Config::default();
@@ -309,6 +438,38 @@ mod tests {
         }
         assert_eq!(last.len(), 1);
         assert_eq!(last[0].program, "churn");
+    }
+
+    #[test]
+    fn an_apple_job_relaunching_on_sighup_is_info() {
+        // com.apple.mDNSResponderHelper.reloaded on 2026-11-19/20: signal 1,
+        // relaunched on network changes, opened a warning 4 times.
+        let cfg = Config::default();
+        let churn = |label: &str, status: i64, items: &[LaunchItem]| {
+            let mut c = JobChecks::default();
+            let mut last = vec![];
+            for k in 0..12u64 {
+                last = c.eval(k * 15_000, &[job(label, Some(100 + k as i32), status)], items, &cfg, &none());
+            }
+            assert_eq!(last.len(), 1, "{label} {status}");
+            last.remove(0)
+        };
+        let o = churn("com.apple.mDNSResponderHelper.reloaded", 1, &[]);
+        assert_eq!(o.level, Level::Info);
+        assert!(o.title.contains("signal 1") && o.title.contains("reload"), "{}", o.title);
+        assert!(!o.actions.contains(&"disable"));
+        assert_eq!(o.fingerprint(), "launchd_loop|com.apple.mDNSResponderHelper.reloaded|-|com.apple.mDNSResponderHelper.reloaded");
+        // A plist under /System is Apple's too.
+        let mut sys = item("com.apple.x", true);
+        sys.plist = "/System/Library/LaunchDaemons/com.apple.x.plist".into();
+        assert_eq!(churn("com.apple.x", 1, &[sys]).level, Level::Info);
+        // Still a warning: an important Apple job, any other exit, a job
+        // that isn't Apple's, and a com.apple. label from a scanned folder.
+        assert_eq!(churn("com.apple.mDNSResponder", 1, &[]).level, Level::Warning);
+        assert_eq!(churn("com.apple.mDNSResponderHelper.reloaded", 1 << 8, &[]).level, Level::Warning);
+        assert_eq!(churn("com.apple.mDNSResponderHelper.reloaded", 15, &[]).level, Level::Warning);
+        assert_eq!(churn("org.example.agent", 1, &[]).level, Level::Warning);
+        assert_eq!(churn("com.apple.fake", 1, &[item("com.apple.fake", true)]).level, Level::Warning);
     }
 
     #[test]

@@ -77,6 +77,9 @@ fn main() {
             let me = std::env::current_exe().unwrap();
             let rest: Vec<String> = std::env::args().skip(2).collect();
             // The child must not hold our stdout: the caller reads it to EOF.
+            // Never waited for on purpose: this process exits at once and
+            // leaves the child an orphan (that is the fixture).
+            #[allow(clippy::zombie_processes)]
             let child = std::process::Command::new(me)
                 .args(&rest)
                 .stdin(std::process::Stdio::null())

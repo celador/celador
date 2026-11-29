@@ -98,7 +98,17 @@ config! {
     disk_path: string = "/";
     disk_error_pct: f64 = 10.0;
     disk_warn_pct: f64 = 15.0;
+    /// Hysteresis: free disk reported low (warning or error) stays reported
+    /// until it is this many points above the level that opened it, so a
+    /// volume hovering at 15.0% opens one finding, not one an hour.
+    disk_clear_points: f64 = 2.0;
     pressure_warn_s: u64 = 300;
+    /// Thermal pressure serious or critical opens a finding only after it
+    /// has lasted this long.
+    thermal_open_s: u64 = 120;
+    /// A thermal finding stays open until the pressure has been below
+    /// serious for this long.
+    thermal_close_s: u64 = 300;
     gateway_enabled: bool = true;
     /// The gateway's own HTTP endpoint (its API server). 127.0.0.1:9119 is
     /// the dashboard, a different process.
@@ -126,6 +136,9 @@ config! {
     load_warn_s: u64 = 120;
     runaway_cpu_pct: f64 = 80.0;
     runaway_s: u64 = 600;
+    /// Hysteresis: once a runaway is reported, it stays until the process
+    /// drops under this share of one core (it opens above `runaway_cpu_pct`).
+    runaway_cpu_clear_pct: f64 = 60.0;
     hog_mb: u64 = 6144;
     /// A VM's process is judged against its VM's configured guest memory
     /// plus this margin (colima/Lima `memory:`, Docker Desktop's setting).
@@ -139,6 +152,12 @@ config! {
     restart_loop_window_s: u64 = 600;
     launchd_fail_s: u64 = 120;
     launchd_stable_s: u64 = 600;
+    /// An Apple job (com.apple.*, from /System) relaunching after a SIGHUP
+    /// is launchd reloading it, so its loop is info. These labels stay a
+    /// warning.
+    launchd_important_labels: strings = ["com.apple.WindowServer", "com.apple.loginwindow", "com.apple.mDNSResponder",
+        "com.apple.configd", "com.apple.opendirectoryd", "com.apple.securityd", "com.apple.coreservicesd",
+        "com.apple.logd", "com.apple.notifyd", "com.apple.powerd", "com.apple.syslogd", "com.apple.kernelmanagerd"];
     leftover_age_s: u64 = 14400;
     /// Leftover resource floor: over this much memory, or over this share of
     /// one core averaged over the last hour.
@@ -231,6 +250,12 @@ config! {
     new_item_ttl_s: u64 = 86400;
 
     // Info level and finding lifetimes
+    /// Quiet period: a finding of `quiet_checks` that closed by itself less
+    /// than this long ago and is observed again continues (same id, first
+    /// seen kept, an "again" count) instead of opening a new one.
+    quiet_period_s: u64 = 1800;
+    /// The checks the quiet period applies to.
+    quiet_checks: strings = ["thermal", "runaway_cpu", "unusual_cpu", "launchd_loop", "restart_loop"];
     crash_info_ttl_s: u64 = 3600;
     report_error_ttl_s: u64 = 86400;
     emergency_ttl_s: u64 = 86400;
@@ -300,6 +325,11 @@ config! {
     log_max_behind: u64 = 16_777_216;
     io_queue: u64 = 256;
     degraded_sample_ms: u64 = 50;
+    /// Wall-clock budget of one process-table pass, ms (0: none). On a
+    /// starved Mac the pass stops there; processes not reached keep their
+    /// last reading and are read first next pass (rotation by pid), so the
+    /// loop keeps its cadence and the emergency signals stay on time.
+    proc_budget_ms: u64 = 1000;
     degraded_self_late_ms: u64 = 3000;
 
     /// Ignore rules: "check|program|user|label[|condition]", `*` matches
@@ -423,6 +453,9 @@ impl Config {
             if v == 0 {
                 return Err(format!("{k} must be above 0"));
             }
+        }
+        if self.runaway_cpu_clear_pct > self.runaway_cpu_pct {
+            return Err("runaway_cpu_clear_pct must not be above runaway_cpu_pct".into());
         }
         for (k, v) in [("low_power_load_factor", self.low_power_load_factor), ("idle_holder_cpu_pct", self.idle_holder_cpu_pct)] {
             if v <= 0.0 {

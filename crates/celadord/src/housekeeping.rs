@@ -584,7 +584,7 @@ impl Daemon {
         if let Some(s) = self.hk.by_fp(&f.fp) {
             let mut v = s.to_json();
             json::set(&mut v, "account", json::s(&account_name(s.uid)));
-            if let Some(a) = self.hk.approvals.iter().filter(|a| a.fp == f.fp).next_back() {
+            if let Some(a) = self.hk.approvals.iter().rfind(|a| a.fp == f.fp) {
                 json::set(&mut v, "approval", a.to_json());
                 json::set(&mut v, "pending", json::s(&a.why));
             }
@@ -624,7 +624,7 @@ impl Daemon {
             }
             at_login.push((it.mem, json::obj(vec![("label", json::s(&it.label)), ("what", json::s(&j.what)), ("user", json::s(&it.user)), ("mem", json::u(it.mem)), ("tier", json::s(j.tier.key())), ("plist", json::s(&it.plist))])));
         }
-        at_login.sort_by(|a, b| b.0.cmp(&a.0));
+        at_login.sort_by_key(|a| std::cmp::Reverse(a.0));
         let st = self.hk.stats.clone().unwrap_or_default();
         json::obj(vec![
             ("suggestions", json::arr(sugg)),

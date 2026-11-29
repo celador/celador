@@ -5,6 +5,7 @@
     scripts/live_app.py t15        # live test 15: the screen signal through WindowServer
     scripts/live_app.py quit       # the app's part of live test 11 (quit, --login while off, open = start)
     scripts/live_app.py budget [M] # the app idle: CPU and footprint over M minutes (default 10)
+    scripts/live_app.py hero       # the panel hero's "Force quit <top group>…" under memory pressure
     scripts/live_app.py all        # states, t15, quit
     scripts/live_app.py cleanup
 
@@ -357,6 +358,76 @@ def quit_test():
     L.result("app quit/start", all(oks.values()), json.dumps(oks))
 
 
+HERO = os.path.join(L.BASE, "hero-quit.json")
+
+
+def hero_report():
+    try:
+        with open(HERO) as f:
+            return json.loads(f.read())
+    except Exception:
+        return None
+
+
+def hero():
+    """The hero's "Force quit <top group>…" (card 6b): a registered memory
+    hog under injected memory pressure is the top group the hero may force
+    quit (the daemon lists no real process: dev mode, registered only); the
+    app's own code path performs the first confirm row (the existing
+    `force_quit` with pid and start time), headless, no status item, no
+    click. Only the hog dies; an unregistered copy of the same program
+    lives."""
+    log("## The panel hero's Force quit <top group>… under injected memory pressure (dev daemon, headless app, no clicks)")
+    # Orphans (re-parented to launchd), so both are one group named after
+    # their program, whatever started this script.
+    def orphan(mb):
+        r = L.sh(L.proc_bin("herohog"), "orphan", "hold", str(mb), "900")
+        pid = int(r.stdout.strip())
+        L.track(pid)
+        return pid
+    hog, ctl = orphan(1024), orphan(64)
+    L.cli("dev", "register", str(hog))
+    log(f"memory hog pid {hog} (1 GB, registered); control pid {ctl} (same program and group, not registered)")
+    L.inject("pressure")
+    f = L.wait_for(lambda: L.open_finding("memory_pressure"), 30, step=1)
+    log(f"memory_pressure finding: {f and f['title']}")
+    time.sleep(16)  # one process sample (15 s) with the hog in it
+    top = L.jcli("top", "--since", "1m")
+    mem = (top.get("groups") or {}).get("memory", [])
+    log("top memory groups (procs the hero may force quit): " + "; ".join(f"{g['name']} {g['mem'] >> 20} MB procs {[p['pid'] for p in g.get('procs', [])]}" for g in mem))
+    try:
+        os.remove(HERO)
+    except OSError:
+        pass
+    t0 = int(time.time() * 1000)
+    start_app(("--test-hero-quit", HERO))
+    rep = L.wait_for(lambda: (lambda r: r if r and r.get("performed") and any("Force quit" in b and ("killed" in b or "Couldn't" in b or "not done" in b) for b in r.get("hero_body", [])) else None)(hero_report()), 60, step=0.5)
+    rep = rep or hero_report() or {}
+    log("app report: " + json.dumps(rep, indent=1))
+    time.sleep(1)
+    hog_dead, ctl_alive = not L.alive(hog), L.alive(ctl)
+    acts = [e["msg"] for e in L.jcli("events", "--since", "10m", "--level", "info", "--limit", "2000") if e["t"] >= t0 and e["kind"] == "action"]
+    log(f"hog dead: {hog_dead}; control alive: {ctl_alive}; actions since the app started: {acts}")
+    rows = rep.get("rows", [])
+    oks = {
+        "finding": bool(f),
+        "button": (rep.get("buttons") or [""])[0] == "Force quit herohog…",
+        "rows": len(rows) == 1 and rows[0]["force_quit"] and rows[0]["force_quit"].get("pid") == hog,
+        "hero_result": any(b.startswith(f"Force quit herohog (pid {hog}): killed") for b in rep.get("hero_body", [])),
+        "hog_dead": hog_dead,
+        "control_alive": ctl_alive,
+        "one_action": len(acts) == 1 and f"pid {hog}" in acts[0],
+    }
+    stop_app()
+    L.inject("pressure", False)
+    for pid in (hog, ctl):
+        try:
+            os.kill(pid, 9)  # our own testproc copies (tracked; cleanup re-checks the path)
+        except OSError:
+            pass
+    L.result("hero force quit", all(oks.values()), json.dumps(oks))
+
+
 def rusage(pid):
     class RI(ctypes.Structure):
         _fields_ = [("uuid", ctypes.c_uint8 * 16), ("user", ctypes.c_uint64), ("system", ctypes.c_uint64), ("pkg_idle_wkups", ctypes.c_uint64), ("interrupt_wkups", ctypes.c_uint64), ("pageins", ctypes.c_uint64), ("wired", ctypes.c_uint64), ("resident", ctypes.c_uint64), ("footprint", ctypes.c_uint64), ("start", ctypes.c_uint64), ("exit", ctypes.c_uint64)]
@@ -419,6 +490,8 @@ def main():
                     t15()
                 elif t == "quit":
                     quit_test()
+                elif t == "hero":
+                    hero()
                 elif t == "budget":
                     budget(int(args[args.index("budget") + 1]) if len(args) > args.index("budget") + 1 else 10)
                 elif t.isdigit():

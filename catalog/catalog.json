@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "comment": "What Celador knows about the software on this Mac (SPEC 'The catalog'). The first matching entry wins: specific entries first, broad rules last. Each entry: id, what, tier (typical, probably_okay, iffy, wtf), match (an object, or a list of alternatives; fields team, ident, bundle, path, label, name, user, apple, job; '*' matches anything, '~/' is any watched account's home), and optionally why, app (whose last-opened date counts for its helpers), always_used (a service used without opening its app), iffy_when / wtf_when (listens_all, login, app_missing). Hard facts still apply on top of an entry: a program that isn't there, the Trash, root from a user-writable folder, a failing launchd job. Edit with sudo; the daemon reloads it within 10 s.",
+  "comment": "What Celador knows about the software on this Mac (SPEC 'The catalog'). The first matching entry wins: specific entries first, broad rules last. Each entry: id, what, tier (typical, probably_okay, iffy, wtf), match (an object, or a list of alternatives; fields team, ident, bundle, path, label, name, user, apple, job; '*' matches anything, '~/' is any watched account's home), and optionally why, group (processes whose path matches are one group: no per-process new-program or long-running info), app (whose last-opened date counts for its helpers), always_used (a service used without opening its app), iffy_when / wtf_when (listens_all, login, app_missing), model_server (the name of a local model server, matched by path or an interpreter's command: no hog or leak warning while memory pressure is normal). Hard facts still apply on top of an entry: a program that isn't there, the Trash, root from a user-writable folder, a failing launchd job. Edit with sudo; the daemon reloads it within 10 s.",
   "system_names": [
     "launchd", "kernel_task", "WindowServer", "loginwindow", "mds", "mds_stores", "mdworker", "mdworker_shared", "mdbulkimport",
     "cfprefsd", "distnoted", "syslogd", "logd", "configd", "securityd", "trustd", "opendirectoryd", "coreaudiod", "bluetoothd",
@@ -15,7 +15,7 @@
     {"id": "celador", "what": "Celador, this Mac's doctor (its daemon, CLI, menu bar app and test harness)", "tier": "typical",
      "match": [{"path": ["/usr/local/libexec/celadord", "/usr/local/bin/celador", "/Applications/Celador.app/*", "~/code/celador/target/*"]}, {"label": "ai.elier.celador*"}]},
 
-    {"id": "mlx-lm", "what": "the MLX LM model server (mlx_lm.server, installed with uv); a loaded model holds its memory even when idle", "tier": "probably_okay",
+    {"id": "mlx-lm", "what": "the MLX LM model server (mlx_lm.server, installed with uv); a loaded model holds its memory even when idle", "tier": "probably_okay", "model_server": "MLX LM",
      "why": "A local language-model server, usually kept alive by a LaunchAgent; launchd restarts it if it is stopped.",
      "match": {"path": "~/.local/share/uv/tools/mlx-lm/*"}},
     {"id": "elier-services", "what": "one of the owner's own services (an ai.elier.* LaunchAgent)", "tier": "probably_okay",
@@ -67,7 +67,7 @@
     {"id": "take-control", "what": "N-able Take Control (N-central): the remote-support viewer and its root helpers", "tier": "probably_okay",
      "match": [{"team": "YT3GCGK3Z7"}, {"label": "com.mspanywhere.*"}, {"path": ["/Applications/Take Control Viewer for N-central.app/*", "/Library/PrivilegedHelperTools/com.mspanywhere.*"]}],
      "app": "/Applications/Take Control Viewer for N-central.app"},
-    {"id": "ollama", "what": "Ollama, a local LLM server", "tier": "probably_okay",
+    {"id": "ollama", "what": "Ollama, a local LLM server", "tier": "probably_okay", "model_server": "Ollama",
      "why": "A local model server; it should listen on this Mac only (127.0.0.1) unless other machines are meant to use it.",
      "match": [{"team": "3MU9H2V9Y9"}, {"path": ["/Applications/Ollama.app/*", "/opt/homebrew/Cellar/ollama/*"]}, {"label": "*ollama*"}],
      "app": "/Applications/Ollama.app", "iffy_when": ["listens_all"]},
@@ -122,7 +122,11 @@
     {"id": "apple", "what": "part of macOS (Apple-signed)", "tier": "typical", "match": {"apple": true, "job": false}},
     {"id": "system-folders", "what": "part of macOS (in a SIP-protected system folder)", "tier": "typical",
      "match": {"job": false, "path": ["/System/*", "/usr/libexec/*", "/usr/sbin/*", "/usr/bin/*", "/bin/*", "/sbin/*", "/Library/Apple/*", "/System/Volumes/Preboot/Cryptexes/*"]}},
-    {"id": "simulator-apps", "what": "an app or service running inside an iOS simulator", "tier": "probably_okay", "match": {"path": ["~/Library/Developer/CoreSimulator/Devices/*", "~/Library/Developer/XCTestDevices/*"]}},
+    {"id": "simulator-apps", "what": "an app or service running inside an iOS simulator", "tier": "probably_okay", "group": "iOS Simulator (Xcode)", "match": {"path": ["~/Library/Developer/CoreSimulator/Devices/*", "~/Library/Developer/XCTestDevices/*"]}},
+    {"id": "ios-simulator", "what": "the iOS Simulator (Xcode): its runtime's own daemons, CoreSimulator and Xcode's device services", "tier": "typical",
+     "why": "Part of Xcode, typical on a developer Mac: a booted simulator runs a whole iOS of its own.", "group": "iOS Simulator (Xcode)",
+     "match": {"job": false, "path": ["*.simruntime/Contents/Resources/RuntimeRoot/*", "/Library/Developer/CoreSimulator/*", "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/*",
+       "/Library/Developer/PrivateFrameworks/CoreDevice.framework/*", "/Applications/Xcode*.app/Contents/Developer/Applications/Simulator.app/*", "/Applications/Xcode*.app/Contents/Developer/Platforms/*Simulator.platform/*"]}},
     {"id": "xcode-builds", "what": "an app, test or tool built by Xcode (DerivedData)", "tier": "probably_okay", "match": {"path": "~/Library/Developer/Xcode/DerivedData/*"}},
     {"id": "apple-developer", "what": "Apple developer tools (Xcode, the iOS simulators, CoreSimulator)", "tier": "typical",
      "match": {"path": ["/Library/Developer/*", "/Applications/Xcode.app/*", "~/Library/Developer/*"], "job": false}},

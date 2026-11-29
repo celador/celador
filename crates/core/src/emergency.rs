@@ -75,11 +75,14 @@ pub struct Injected {
     pub screen: bool,
     pub starved: bool,
     pub reports: bool,
+    /// Memory pressure reads as critical (the memory_pressure check opens
+    /// its error and names the top groups; the memory signal sees it too).
+    pub pressure: bool,
 }
 
 impl Injected {
     pub fn any(&self) -> bool {
-        self.memory || self.cpu || self.screen || self.starved || self.reports
+        self.memory || self.cpu || self.screen || self.starved || self.reports || self.pressure
     }
     pub fn set(&mut self, name: &str, on: bool) -> bool {
         match name {
@@ -88,6 +91,7 @@ impl Injected {
             "screen" => self.screen = on,
             "starved" => self.starved = on,
             "reports" => self.reports = on,
+            "pressure" => self.pressure = on,
             _ => return false,
         }
         true
@@ -121,11 +125,50 @@ pub struct Inputs {
 /// One timer wake for the daemon-starved signal: the new late streak, and
 /// whether this wake was late because Celador itself was busy (that is
 /// Celador degradation, never a machine signal, and it breaks the streak).
-pub fn starved_tick(streak: u32, late_ms: u64, self_caused: bool, cfg: &Config) -> (u32, bool) {
-    if late_ms > cfg.late_ms && !self_caused {
+///
+/// Only the CPU time Celador's event thread itself used since the deadline
+/// (`own_cpu_ms`, its thread CPU clock) excuses lateness. Time the thread
+/// spent waiting on the system (blocked in a kernel call, paging its own
+/// memory back in, runnable but given no CPU) is the machine's, so a long
+/// loop iteration that was mostly waiting still counts toward starved.
+pub fn starved_tick(streak: u32, late_ms: u64, own_cpu_ms: u64, cfg: &Config) -> (u32, bool) {
+    if late_ms <= cfg.late_ms {
+        (0, false)
+    } else if late_ms.saturating_sub(own_cpu_ms) > cfg.late_ms {
         (streak + 1, false)
     } else {
-        (0, late_ms > cfg.late_ms && self_caused)
+        (0, true)
+    }
+}
+
+/// The event thread's CPU clock at points of its loop (start and end of
+/// each iteration), to tell how much of a late wake Celador's own computing
+/// explains: `since(deadline, now_cpu)` is the CPU it used since the
+/// deadline, rounded up to the latest point at or before the deadline (an
+/// upper bound, so lateness is never wrongly blamed on the machine).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OwnCpu {
+    /// (uptime ms, thread CPU ns), oldest first once full.
+    marks: [(u64, u64); 8],
+    n: usize,
+}
+
+impl OwnCpu {
+    pub fn mark(&mut self, up_ms: u64, cpu_ns: u64) {
+        if self.n == self.marks.len() {
+            self.marks.copy_within(1.., 0);
+            self.n -= 1;
+        }
+        self.marks[self.n] = (up_ms, cpu_ns);
+        self.n += 1;
+    }
+
+    /// CPU ms the thread used from `since_up` to now (`now_cpu_ns`). With no
+    /// point at or before `since_up`, from the oldest point kept.
+    pub fn since(&self, since_up: u64, now_cpu_ns: u64) -> u64 {
+        let m = &self.marks[..self.n];
+        let from = m.iter().rev().find(|&&(up, _)| up <= since_up).or(m.first()).map(|&(_, c)| c).unwrap_or(now_cpu_ns);
+        now_cpu_ns.saturating_sub(from) / 1_000_000
     }
 }
 
@@ -740,7 +783,7 @@ impl Emergency {
                         }
                     })
                     .collect();
-                let helpers = g.members.iter().filter(|m| !g.signal.contains(m)).map(|&m| format!("{} ({})", table[m].name, table[m].pid)).collect();
+                let helpers = g.members.iter().filter(|m| !g.signal.contains(m)).map(|&m| format!("{} ({})", crate::util::program_name(&table[m].name, &table[m].path), table[m].pid)).collect();
                 GroupAct {
                     key: g.key.clone(),
                     name: g.name.clone(),
@@ -1520,11 +1563,12 @@ mod tests {
     #[test]
     fn celador_blocking_itself_is_degradation_not_an_emergency() {
         let c = cfg();
-        // Three late wakes all explained by Celador's own busy time.
+        // Three late wakes all explained by Celador's own CPU time (5 s
+        // late, 4.5 s of it computing: 0.5 s left unexplained).
         let mut streak = 0;
         let mut degraded = 0;
         for _ in 0..5 {
-            let (s, d) = starved_tick(streak, 5000, true, &c);
+            let (s, d) = starved_tick(streak, 5000, 4500, &c);
             streak = s;
             degraded += d as u32;
         }
@@ -1539,9 +1583,74 @@ mod tests {
         // Not self-caused: the streak builds and counts.
         let mut streak = 0;
         for _ in 0..3 {
-            streak = starved_tick(streak, 5000, false, &c).0;
+            streak = starved_tick(streak, 5000, 0, &c).0;
         }
         assert_eq!(streak, 3);
+        // On time breaks the streak and is no degradation.
+        assert_eq!(starved_tick(2, 3000, 0, &c), (0, false));
+    }
+
+    #[test]
+    fn a_long_iteration_spent_waiting_on_the_system_counts_toward_starved() {
+        // 2026-11-20 12:25-13:04: one loop iteration ran 67.5 s, and the
+        // timer that should have fired 2 s into it was 65.5 s late. The
+        // iteration's wall time used to excuse the lateness as Celador's
+        // own ("timer late because Celador was busy"), cancelling the only
+        // distress signal. Its event thread used ~0.9 s of CPU in that
+        // time: the rest was waiting on the system.
+        let c = cfg();
+        let mut own = OwnCpu::default();
+        let cpu0 = 7_000_000_000u64; // the thread's CPU clock, ns
+        let mut streak = 0;
+        let mut up = 1_000_000u64;
+        for _ in 0..3 {
+            // Iteration starts; the sys deadline is 2 s in; the iteration
+            // ends 67.5 s later having used 900 ms of CPU; the late timer is
+            // handled at the start of the next one.
+            let start_cpu = cpu0 + streak as u64 * 900_000_000;
+            own.mark(up, start_cpu);
+            let deadline = up + 2_000;
+            let end = up + 67_539;
+            own.mark(end, start_cpu + 900_000_000);
+            let late = end - deadline;
+            let cpu_ms = own.since(deadline, start_cpu + 900_000_000);
+            assert_eq!(cpu_ms, 900, "CPU since the start of the iteration the deadline fell in");
+            let (s, self_late) = starved_tick(streak, late, cpu_ms, &c);
+            assert!(!self_late, "late {late} ms with {cpu_ms} ms own CPU is not Celador's doing");
+            streak = s;
+            up = end + 10;
+        }
+        assert_eq!(streak, 3, "three such wakes make the daemon-starved signal");
+        let mut e = Emergency::default();
+        let mut t = table();
+        let a = run(&mut e, 0, 80, &|i| {
+            i.pressure = Some(4);
+            i.late_streak = streak;
+        }, &mut t, &c);
+        assert!(confirmed(&a), "memory pressure plus daemon starved confirms (two-source rule unchanged)");
+
+        // The same long iteration spent computing is Celador's own.
+        let mut own = OwnCpu::default();
+        own.mark(10_000, 0);
+        own.mark(77_539, 67_000_000_000);
+        let cpu_ms = own.since(12_000, 67_000_000_000);
+        assert_eq!(starved_tick(0, 65_539, cpu_ms, &c), (0, true));
+        // A deadline passed while idle in the wait: the CPU since the last
+        // point before it, which is ~none.
+        let mut own = OwnCpu::default();
+        own.mark(0, 5_000_000);
+        own.mark(100, 9_000_000);
+        assert_eq!(own.since(5_000, 9_000_000), 0);
+        // Deadline older than every point kept: from the oldest (upper bound).
+        let mut own = OwnCpu::default();
+        own.mark(100, 5_000_000);
+        own.mark(200, 9_000_000);
+        assert_eq!(own.since(50, 12_000_000), 7);
+        let mut own = OwnCpu::default();
+        for i in 0..20u64 {
+            own.mark(1_000 + i * 100, i * 1_000_000);
+        }
+        assert_eq!(own.since(10, 19_000_000), 7, "from the oldest of the 8 kept points");
     }
 
     #[test]

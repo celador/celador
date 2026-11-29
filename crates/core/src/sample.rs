@@ -196,6 +196,24 @@ pub struct ProcState {
     /// When each profile check's condition started (CPU, memory, threads,
     /// open files, disk I/O), unix ms; 0 = not above.
     pub unusual_since: [u64; 5],
+    /// Reported as a never-seen program: stays reported for this process's
+    /// life, so memory or CPU dipping under the bar doesn't close the
+    /// finding and reopen it as "new" again.
+    pub new_reported: bool,
+    /// When this process's counters were last read (CLOCK_UPTIME_RAW ns,
+    /// taken at the rusage call); 0 = never. Its rates divide by the time
+    /// since its own previous read, not by the pass's spacing.
+    pub read_ns: u64,
+    /// The catalog group this process belongs to (`group` in catalog.json,
+    /// "iOS Simulator (Xcode)"), valid while `group_gen` matches the
+    /// catalog's load; 0 = not decided yet.
+    pub group: Option<Arc<str>>,
+    pub group_gen: u64,
+    /// The local model server this process is (`model_server` in
+    /// catalog.json, "Ollama"), valid while `model_gen` matches the
+    /// catalog's load; 0 = not decided yet.
+    pub model_server: Option<Arc<str>>,
+    pub model_gen: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -342,6 +360,122 @@ pub struct ProcSampler {
     /// New processes per second since the previous sample (a lower bound:
     /// see `pid_advance`). None on the first sample.
     pub new_per_s: Option<f64>,
+    ncpu: u32,
+    /// Debug notes from the latest sample (a CPU rate capped at the core
+    /// count); the daemon logs and clears them.
+    pub notes: Vec<String>,
+    /// Wall-clock budget of one pass, ms (0: none). Processes the pass
+    /// doesn't reach in time keep their last reading and are read first in
+    /// the next pass: the rotation goes by pid from where it stopped.
+    pub budget_ms: u64,
+    /// The pid read last; the next pass starts after it.
+    cursor: i32,
+    /// (pid, kinfo index) of this pass's processes, sorted by pid.
+    order: Vec<(i32, u32)>,
+    /// The clock the budget and the per-read timing use (CLOCK_UPTIME_RAW
+    /// ns; tests substitute a slow one).
+    pub clock: fn() -> u64,
+    /// Where the latest pass spent its time.
+    pub pass: PassStats,
+}
+
+/// Kinds of kernel read in a process pass, for `PassStats`: the process
+/// table (one sysctl), a new process's identity (path, session,
+/// coalition, responsible process), rusage, thread count, open files.
+pub const READS: [&str; 5] = ["kinfo", "identity", "rusage", "threads", "fds"];
+
+/// Where one process pass spent its time, so a slow pass names its cause:
+/// waiting on the system (wall time far above the thread's CPU time, page-
+/// ins of the daemon itself) or computing, and in which kind of read.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PassStats {
+    /// Wall time of the pass, and the sampling thread's own CPU time in it, ns.
+    pub wall_ns: u64,
+    pub cpu_ns: u64,
+    /// Time in each kind of read (`READS`), ns, and the number of calls.
+    pub read_ns: [u64; 5],
+    pub calls: [u32; 5],
+    /// The slowest single read: (kind index into `READS`, pid, ns).
+    pub slowest: (u8, i32, u64),
+    /// Processes read this pass; processes the budget left unread that keep
+    /// their last reading; new processes the budget left for a later pass.
+    pub read: u32,
+    pub carried: u32,
+    pub deferred: u32,
+    /// This process's own page-ins (major faults) during the pass.
+    pub pageins: u64,
+}
+
+impl PassStats {
+    /// One line for Celador's health: "wall 1200 ms, CPU 40 ms, rusage 900
+    /// ms, slowest read threads pid 412 300 ms, 0 own page-ins, read 120 of
+    /// 2600 (budget)".
+    pub fn summary(&self) -> String {
+        let ms = |ns: u64| ns / 1_000_000;
+        let k = (0..READS.len()).max_by_key(|&i| self.read_ns[i]).unwrap_or(0);
+        let total = self.read + self.carried + self.deferred;
+        let mut s = format!(
+            "wall {} ms, CPU {} ms, {} {} ms, slowest read {} pid {} {} ms, {} own page-ins, read {} of {}",
+            ms(self.wall_ns),
+            ms(self.cpu_ns),
+            READS[k],
+            ms(self.read_ns[k]),
+            READS[self.slowest.0 as usize % READS.len()],
+            self.slowest.1,
+            ms(self.slowest.2),
+            self.pageins,
+            self.read,
+            total
+        );
+        if self.carried + self.deferred > 0 {
+            s.push_str(" (budget)");
+        }
+        s
+    }
+
+    pub fn to_json(&self) -> crate::json::J {
+        use crate::json;
+        json::obj(vec![
+            ("wall_us", json::u(self.wall_ns / 1000)),
+            ("cpu_us", json::u(self.cpu_ns / 1000)),
+            ("reads_us", json::obj(READS.iter().zip(self.read_ns).map(|(k, v)| (*k, json::u(v / 1000))).collect())),
+            ("calls", json::obj(READS.iter().zip(self.calls).map(|(k, v)| (*k, json::u(v as u64))).collect())),
+            ("slowest_read", json::s(READS[self.slowest.0 as usize % READS.len()])),
+            ("slowest_read_pid", json::i(self.slowest.1 as i64)),
+            ("slowest_read_us", json::u(self.slowest.2 / 1000)),
+            ("read", json::u(self.read as u64)),
+            ("carried", json::u(self.carried as u64)),
+            ("deferred", json::u(self.deferred as u64)),
+            ("own_pageins", json::u(self.pageins)),
+        ])
+    }
+}
+
+/// Run one kernel read and add its time to `st`.
+fn timed<T>(st: &mut PassStats, clock: fn() -> u64, kind: usize, pid: i32, f: impl FnOnce() -> T) -> T {
+    let t0 = clock();
+    let r = f();
+    let d = clock().saturating_sub(t0);
+    st.read_ns[kind] += d;
+    st.calls[kind] += 1;
+    if d > st.slowest.2 {
+        st.slowest = (kind as u8, pid, d);
+    }
+    r
+}
+
+/// Rates between two reads of one process's counters, each over that
+/// process's own elapsed time `read_ns - prev_read_ns` (CLOCK_UPTIME_RAW).
+/// A pass that stalls reads later processes later: dividing their deltas by
+/// the pass's spacing inflated them past the core count. CPU% is capped at
+/// `ncpu * 100` as a last guard. Returns (cpu_pct, disk_bps, wakeups_ps,
+/// capped), or None when no time has passed (rates unknown).
+pub fn proc_rates(prev_read_ns: u64, read_ns: u64, d_cpu_ns: u64, d_disk: u64, d_wake: u64, ncpu: u32) -> Option<(f64, f64, f64, bool)> {
+    let el = read_ns.checked_sub(prev_read_ns).filter(|&e| e > 0)? as f64;
+    let secs = el / 1e9;
+    let raw = d_cpu_ns as f64 / el * 100.0;
+    let cap = ncpu.max(1) as f64 * 100.0;
+    Some((raw.min(cap), d_disk as f64 / secs, d_wake as f64 / secs, raw > cap))
 }
 
 /// macOS hands out pids in order up to PID_MAX (99,999), then starts again
@@ -376,31 +510,96 @@ impl ProcSampler {
             root: sys::geteuid() == 0,
             newest: None,
             new_per_s: None,
+            ncpu: sys::ncpu(),
+            notes: Vec::new(),
+            budget_ms: 0,
+            cursor: 0,
+            order: Vec::with_capacity(1024),
+            clock: sys::uptime_ns,
+            pass: PassStats::default(),
         }
     }
 
     /// Take a process table sample. Returns the table, sorted by pid.
     /// `leak_step_ms`: spacing of leak-history points.
+    ///
+    /// With `budget_ms` set, the pass stops reading once that much wall time
+    /// has gone (at least one process is always read). The rest keep their
+    /// last reading (carried) or, if new, wait for a later pass (deferred);
+    /// the next pass starts after the last pid read, so every process is
+    /// reached in turn and a slow system can't stretch one pass to minutes.
     pub fn sample(&mut self, now_ms: u64, up_ns: u64, leak_step_ms: u64) -> &[Proc] {
-        let n = self.kinfo.refresh();
-        let dt_ns = if self.last_up_ns == 0 { 0 } else { up_ns.saturating_sub(self.last_up_ns) };
+        let clock = self.clock;
+        let t_start = clock();
+        let cpu0 = sys::thread_cpu_ns();
+        let pg0 = sys::self_pageins();
+        let mut ps = PassStats::default();
+        let kinfo = &mut self.kinfo;
+        let n = timed(&mut ps, clock, 0, 0, || kinfo.refresh());
+        // Rates need a previous pass (none after a reset); each process's
+        // rate then spans its own reads, see `proc_rates`.
+        let have_prev = self.last_up_ns != 0;
         self.last_up_ns = up_ns;
+        self.notes.clear();
         self.cur.clear();
         self.restricted = 0;
         self.samples += 1;
         let detail = self.samples % self.detail_every.max(1) as u64 == 1 || self.detail_every <= 1;
+        // kernel_task (pid 0) is never measured here; zombies have nothing
+        // to read.
+        self.order.clear();
         for i in 0..n {
             let k = self.kinfo.get(i);
-            if k.pid <= 0 || k.zombie {
-                if k.pid == 0 {
-                    // kernel_task: visible as pid 0, never measured here.
-                }
-                continue;
+            if k.pid > 0 && !k.zombie {
+                self.order.push((k.pid, i as u32));
+            }
+        }
+        self.order.sort_unstable();
+        let m = self.order.len();
+        let cursor = self.cursor;
+        let first = self.order.partition_point(|&(pid, _)| pid <= cursor);
+        let budget_ns = self.budget_ms.saturating_mul(1_000_000);
+        let mut out_of_time = false;
+        let mut newest: Option<(u64, i32)> = None;
+        for r in 0..m {
+            let k = self.kinfo.get(self.order[(first + r) % m].1 as usize);
+            if newest.is_none_or(|nw| (k.start_us, k.pid) > nw) {
+                newest = Some((k.start_us, k.pid));
             }
             let prev = match self.prev.binary_search_by_key(&k.pid, |p| p.pid) {
                 Ok(j) if self.prev[j].start_us == k.start_us => Some(j),
                 _ => None,
             };
+            if !out_of_time && r > 0 && budget_ns > 0 && clock().saturating_sub(t_start) >= budget_ns {
+                out_of_time = true;
+            }
+            if out_of_time {
+                // Not reached in time: keep the last reading (its counters
+                // and read time stay together, so the next read's rates
+                // span both reads); a new process waits for its turn.
+                match prev {
+                    Some(j) => {
+                        let q = &mut self.prev[j];
+                        let st = std::mem::take(&mut q.st);
+                        let mut p = q.clone();
+                        p.st = st;
+                        p.ppid = k.ppid;
+                        p.uid = k.uid;
+                        p.has_tty = k.has_tty;
+                        p.pgid = k.pgid;
+                        p.hup_ignored = k.ignores_hup();
+                        if p.restricted {
+                            self.restricted += 1;
+                        }
+                        ps.carried += 1;
+                        self.cur.push(p);
+                    }
+                    None => ps.deferred += 1,
+                }
+                continue;
+            }
+            self.cursor = k.pid;
+            ps.read += 1;
             // Unprivileged, another user's process stays unmeasurable for
             // its whole life: don't ask the kernel again every sample.
             let known_restricted = !self.root && prev.is_some_and(|j| self.prev[j].restricted);
@@ -411,10 +610,14 @@ impl ProcSampler {
                 }
                 None => {
                     let comm = kp::comm_str(&k.comm);
-                    let sid = kp::sid(k.pid).unwrap_or(0);
-                    let coal = kp::coalition(k.pid);
-                    let resp = kp::responsible(k.pid).filter(|&r| r != k.pid);
-                    match kp::path(k.pid, &mut self.pathbuf) {
+                    let pathbuf = &mut self.pathbuf;
+                    let (sid, coal, resp, path) = timed(&mut ps, clock, 1, k.pid, || {
+                        let sid = kp::sid(k.pid).unwrap_or(0);
+                        let coal = kp::coalition(k.pid);
+                        let resp = kp::responsible(k.pid).filter(|&r| r != k.pid);
+                        (sid, coal, resp, kp::path(k.pid, pathbuf))
+                    });
+                    match path {
                         Some(p) => {
                             let path: Arc<str> = Arc::from(p);
                             let name: Arc<str> = Arc::from(crate::util::basename(p));
@@ -450,8 +653,11 @@ impl ProcSampler {
                 rates: false,
                 st,
             };
-            let usage = if known_restricted { None } else { kp::rusage(k.pid, self.tb) };
+            let prev_read_ns = p.st.read_ns;
+            let tb = self.tb;
+            let usage = if known_restricted { None } else { timed(&mut ps, clock, 2, k.pid, || kp::rusage(k.pid, tb)) };
             if let Some(u) = usage {
+                p.st.read_ns = sys::uptime_ns();
                 p.restricted = false;
                 p.cpu_ns = u.cpu_ns;
                 p.footprint = u.footprint;
@@ -463,18 +669,39 @@ impl ProcSampler {
                         p.fds = self.prev[j].fds;
                     }
                     _ => {
-                        p.threads = kp::threads(k.pid).unwrap_or(0);
-                        p.fds = kp::fd_count(k.pid, &mut self.fdbuf).unwrap_or(0);
+                        p.threads = timed(&mut ps, clock, 3, k.pid, || kp::threads(k.pid)).unwrap_or(0);
+                        let fdbuf = &mut self.fdbuf;
+                        p.fds = timed(&mut ps, clock, 4, k.pid, || kp::fd_count(k.pid, fdbuf)).unwrap_or(0);
                     }
                 }
-                if let (Some(j), true) = (prev, dt_ns > 0) {
+                if let (Some(j), true) = (prev, have_prev && prev_read_ns > 0) {
                     let q = &self.prev[j];
                     if !q.restricted {
-                        let secs = dt_ns as f64 / 1e9;
-                        p.cpu_pct = p.cpu_ns.saturating_sub(q.cpu_ns) as f64 / dt_ns as f64 * 100.0;
-                        p.disk_bps = p.disk_bytes.saturating_sub(q.disk_bytes) as f64 / secs;
-                        p.wakeups_ps = p.wakeups.saturating_sub(q.wakeups) as f64 / secs;
-                        p.rates = true;
+                        let d_cpu = p.cpu_ns.saturating_sub(q.cpu_ns);
+                        let r = proc_rates(
+                            prev_read_ns,
+                            p.st.read_ns,
+                            d_cpu,
+                            p.disk_bytes.saturating_sub(q.disk_bytes),
+                            p.wakeups.saturating_sub(q.wakeups),
+                            self.ncpu,
+                        );
+                        if let Some((cpu, disk, wake, capped)) = r {
+                            if capped && self.notes.len() < 3 {
+                                self.notes.push(format!(
+                                    "cpu rate capped at {}% for {} (pid {}): {} ms CPU in {} ms",
+                                    self.ncpu * 100,
+                                    p.name,
+                                    p.pid,
+                                    d_cpu / 1_000_000,
+                                    p.st.read_ns.saturating_sub(prev_read_ns) / 1_000_000
+                                ));
+                            }
+                            p.cpu_pct = cpu;
+                            p.disk_bps = disk;
+                            p.wakeups_ps = wake;
+                            p.rates = true;
+                        }
                     }
                 }
                 p.st.leak.push(now_ms, p.footprint, leak_step_ms);
@@ -507,9 +734,10 @@ impl ProcSampler {
         }
         self.cur.sort_unstable_by_key(|p| p.pid);
         // New-process rate: how far pids advanced, read from the newest
-        // process alive now. Processes that started and exited between two
-        // samples are counted as long as a later one is still alive.
-        if let Some(n) = self.cur.iter().max_by_key(|p| (p.start_us, p.pid)).map(|p| (p.start_us, p.pid)) {
+        // process alive now (from the process table, read or not).
+        // Processes that started and exited between two samples are
+        // counted as long as a later one is still alive.
+        if let Some(n) = newest {
             if let Some((ps, pp, pt)) = self.newest {
                 let dt = now_ms.saturating_sub(pt) as f64 / 1000.0;
                 let adv = if n.0 > ps { pid_advance(pp, n.1) } else { 0 };
@@ -521,12 +749,21 @@ impl ProcSampler {
                 self.newest = Some((n.0, n.1, now_ms));
             }
         }
+        ps.wall_ns = clock().saturating_sub(t_start);
+        ps.cpu_ns = sys::thread_cpu_ns().saturating_sub(cpu0);
+        ps.pageins = sys::self_pageins().saturating_sub(pg0);
+        self.pass = ps;
         std::mem::swap(&mut self.prev, &mut self.cur);
         &self.prev
     }
 
     pub fn table(&self) -> &[Proc] {
         &self.prev
+    }
+
+    /// The pid read last: the next pass starts after it.
+    pub fn cursor(&self) -> i32 {
+        self.cursor
     }
 
     pub fn table_mut(&mut self) -> &mut [Proc] {
@@ -600,6 +837,43 @@ mod tests {
     }
 
     #[test]
+    fn rates_use_each_processs_own_read_time() {
+        // A pass that starts at 100 s and stalls: process A is read at its
+        // start, B 20 s in. Both previous reads were 2 s apart, at 98 and
+        // 98.001 s. Each burned 1 core for its own span.
+        let s = 1_000_000_000u64;
+        let (a0, a1) = (98 * s, 100 * s);
+        let (b0, b1) = (98 * s + 1_000_000, 120 * s);
+        let (cpu_a, disk_a, wake_a, cap_a) = proc_rates(a0, a1, a1 - a0, 4 << 20, 200, 18).unwrap();
+        assert!((cpu_a - 100.0).abs() < 1e-9, "{cpu_a}");
+        assert!((disk_a - 2.0 * 1048576.0).abs() < 1e-6 && (wake_a - 100.0).abs() < 1e-9);
+        assert!(!cap_a);
+        let (cpu_b, disk_b, wake_b, cap_b) = proc_rates(b0, b1, b1 - b0, 4 << 20, 200, 18).unwrap();
+        assert!((cpu_b - 100.0).abs() < 1e-9, "{cpu_b}");
+        // Over its own 21.999 s, not the pass's 2 s spacing (which said 1100%).
+        assert!((disk_b - (4 << 20) as f64 / 21.999).abs() < 1e-3 && (wake_b - 200.0 / 21.999).abs() < 1e-9);
+        assert!(!cap_b);
+        // More CPU than the cores can give in the span: capped at ncpu*100.
+        let (cpu_c, _, _, cap_c) = proc_rates(a0, a1, 53 * (a1 - a0), 0, 0, 18).unwrap();
+        assert_eq!(cpu_c, 1800.0);
+        assert!(cap_c);
+        // No time between reads: unknown, not infinite.
+        assert!(proc_rates(a1, a1, 5, 5, 5, 18).is_none());
+    }
+
+    #[test]
+    fn sampled_cpu_never_exceeds_the_core_count() {
+        let mut s = ProcSampler::new();
+        s.sample(sys::now_ms(), sys::uptime_ns(), 1000);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let t = s.sample(sys::now_ms(), sys::uptime_ns(), 1000);
+        let cap = sys::ncpu() as f64 * 100.0;
+        assert!(t.iter().all(|p| p.cpu_pct <= cap));
+        let me = t.iter().find(|p| p.pid == std::process::id() as i32).unwrap();
+        assert!(me.rates && me.st.read_ns > 0);
+    }
+
+    #[test]
     fn sys_sample_is_sane() {
         let r = SysReader::new("/");
         let s = r.read(sys::now_ms(), sys::uptime_ns(), 0, 100);
@@ -630,5 +904,99 @@ mod tests {
         assert!(h.t.windows(2).all(|w| w[1] - w[0] >= 1000));
         assert_eq!(h.t[7], 9000);
         assert_eq!(h.mem[7], 18);
+    }
+
+    thread_local! {
+        static FAKE_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    /// A clock on which every read of it takes 1 ms: a pass on a starved
+    /// Mac, where each kernel read is slow.
+    fn slow_clock() -> u64 {
+        FAKE_NS.with(|c| {
+            let v = c.get() + 1_000_000;
+            c.set(v);
+            v
+        })
+    }
+
+    #[test]
+    fn a_pass_over_its_budget_stops_and_the_next_resumes_the_rotation() {
+        let mut s = ProcSampler::new();
+        let me = std::process::id() as i32;
+        // A full pass first (no budget): every process read once.
+        s.sample(sys::now_ms(), sys::uptime_ns(), 1000);
+        let p0 = s.pass;
+        assert!(p0.read > 10 && p0.carried == 0 && p0.deferred == 0, "{p0:?}");
+        assert_eq!(p0.read as usize, s.table().len());
+        let max_pid = s.table().last().unwrap().pid;
+        assert_eq!(s.cursor(), max_pid, "a full pass ends where it started");
+        let me_read0 = s.table().iter().find(|p| p.pid == me).unwrap().st.read_ns;
+        assert!(me_read0 > 0);
+
+        // Every read now takes 1 ms and a pass may take 200 ms: the pass
+        // stops early, keeps the rest at their last reading, and the table
+        // still has every process.
+        s.clock = slow_clock;
+        s.budget_ms = 200;
+        s.sample(sys::now_ms(), sys::uptime_ns(), 1000);
+        let p1 = s.pass;
+        let c1 = s.cursor();
+        assert!(p1.read >= 1 && p1.carried > 0, "{p1:?}");
+        assert!((p1.wall_ns / 1_000_000) < 220, "the pass stopped at its budget: {p1:?}");
+        assert_eq!(p1.read + p1.carried, s.table().len() as u32);
+        assert!(p1.summary().ends_with("(budget)"), "{}", p1.summary());
+        // It started right after the previous pass's last pid (wrapping at
+        // the top), so the processes it read are exactly those from there
+        // up to its cursor; the rest were carried.
+        let span = |pid: i32, from: i32, to: i32| if to > from { pid > from && pid <= to } else { pid > from || pid <= to };
+        assert_eq!(s.table().iter().filter(|p| span(p.pid, max_pid, c1)).count() as u32, p1.read);
+        if !span(me, max_pid, c1) {
+            let m = s.table().iter().find(|p| p.pid == me).unwrap();
+            assert_eq!(m.st.read_ns, me_read0, "not reached: the last reading is kept");
+            assert!(m.footprint > 0 && !m.restricted);
+        }
+
+        // The next pass resumes after the cursor: it reads the processes
+        // after c1, not the same ones again.
+        s.sample(sys::now_ms(), sys::uptime_ns(), 1000);
+        let p2 = s.pass;
+        let c2 = s.cursor();
+        assert!(p2.read >= 1 && p2.carried > 0, "{p2:?}");
+        assert_eq!(s.table().iter().filter(|p| span(p.pid, c1, c2)).count() as u32, p2.read);
+        assert_eq!(s.table().iter().filter(|p| span(p.pid, max_pid, c1) && span(p.pid, c1, c2)).count(), 0, "nothing read twice in a row");
+
+        // Keep going: the rotation wraps, and every process is reached,
+        // ours included.
+        let mut wrapped = c2 < c1;
+        let mut me_read = s.table().iter().find(|p| p.pid == me).unwrap().st.read_ns != me_read0;
+        for _ in 0..500 {
+            if wrapped && me_read {
+                break;
+            }
+            let before = s.cursor();
+            s.sample(sys::now_ms(), sys::uptime_ns(), 1000);
+            wrapped |= s.cursor() < before;
+            me_read |= s.table().iter().find(|p| p.pid == me).unwrap().st.read_ns != me_read0;
+        }
+        assert!(wrapped && me_read, "the rotation reached every process (wrapped {wrapped}, ours read {me_read})");
+        // Its rates span its own two reads, however many passes apart.
+        let m = s.table().iter().find(|p| p.pid == me).unwrap();
+        assert!(m.rates && m.cpu_pct <= sys::ncpu() as f64 * 100.0);
+    }
+
+    /// Where a full pass spends its time on this Mac now (run by hand:
+    /// `cargo test -p celador-core --release pass_timing -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn pass_timing() {
+        let mut s = ProcSampler::new();
+        for i in 0..6 {
+            // Pass 1 reads every new process's identity; later passes read
+            // rusage; every 40th (and the first) also threads and open files.
+            s.detail_every = if i == 5 { 1 } else { 40 };
+            s.sample(sys::now_ms(), sys::uptime_ns(), 1000);
+            println!("pass {} ({}): {}", i + 1, if i == 0 || i == 5 { "detail" } else { "plain" }, s.pass.summary());
+            println!("  {}", crate::json::to_string(&s.pass.to_json()));
+        }
     }
 }

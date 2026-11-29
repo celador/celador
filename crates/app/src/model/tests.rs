@@ -4,7 +4,7 @@ const STATE: &str = r#"{
  "icon":"red","paused":false,"paused_until_ms":null,
  "status_line":"load 5.2 · memory normal · swap unknown · disk 28% free",
  "celador":{"state":"degraded","why":["menu bar app main thread late (user 501: 2500 ms)"]},
- "emergency":{"mode":"observe","state":"suspected","signals":["screen: 2 missed pings"],"unavailable":[],"summary":null,"injected":true},
+ "emergency":{"mode":"observe","state":"suspected","signals":["screen: 2 missed pings"],"unavailable":[],"top":"Top memory: llama-server x2 (bob) 46.6 GB, colima (bob) 16.4 GB, mago x5 (bob) 17.0 GB","summary":null,"injected":true},
  "suspended":[{"group":"Xcode build","key":"coalition:42","since_ms":1794950000000,"processes":[{"pid":11,"name":"xcodebuild","uid":501},{"pid":12,"name":"swift-frontend","uid":501}]}],
  "open":[
   {"id":"f1","check":"hog","program":"python3.14","level":"warning","title":"python3.14 (mlx_lm.server) holds 18.7 GB of memory","detail":"pid 4242 · user 501","pid":4242,"actions":["force-quit","not-normal","normal","ignore","snooze"],"opened_ms":1794950000000,"age_s":620,"fingerprint":"hog|python3.14|501|","notes":[{"by":"claude","text":"The MLX server; normal for it."}],"verdict":{"id":"v2","by":"claude","value":"normal","holds":true,"line":"normal: the MLX server, idle"}},
@@ -76,6 +76,20 @@ fn the_menu_is_in_the_specs_order() {
     assert_eq!(t.last().unwrap(), "Quit Celador");
     // "unknown" values come through as the daemon wrote them.
     assert!(t[0].contains("swap unknown"));
+}
+
+#[test]
+fn a_possible_hang_names_who_holds_the_pressured_resource() {
+    let st = json::parse(STATE).unwrap();
+    let runs = HashMap::new();
+    let m = build(&view(&st, &Claude::Available, &runs, None));
+    let h = find(&m, "Possible hang");
+    let kids = titles(&h.children);
+    let top = kids.iter().position(|x| x.starts_with("Top memory: llama-server x2 (bob) 46.6 GB")).unwrap_or_else(|| panic!("{kids:?}"));
+    assert!(top < kids.iter().position(|x| x == "Nothing is stopped while it is only suspected").unwrap());
+    // Clipped in the menu, whole in its tooltip.
+    let item = h.children.iter().filter_map(Node::item).find(|i| i.title.starts_with("Top memory")).unwrap();
+    assert!(item.tip.as_deref().unwrap_or(&item.title).ends_with("mago x5 (bob) 17.0 GB"), "{item:?}");
 }
 
 #[test]

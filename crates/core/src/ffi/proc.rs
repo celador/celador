@@ -217,7 +217,7 @@ pub fn threads(pid: i32) -> Option<u32> {
 
 /// Open file descriptor count, using a caller-owned buffer of proc_fdinfo.
 pub fn fd_count(pid: i32, buf: &mut [libc::proc_fdinfo]) -> Option<u32> {
-    let bytes = (buf.len() * size_of::<libc::proc_fdinfo>()) as i32;
+    let bytes = std::mem::size_of_val(buf) as i32;
     // SAFETY: `buf` is writable for `bytes` bytes.
     let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, buf.as_mut_ptr() as *mut _, bytes) };
     if n <= 0 {
@@ -277,7 +277,13 @@ pub fn parse_procargs(b: &[u8], max: usize) -> Option<String> {
         }
         out.push_str(&String::from_utf8_lossy(&b[s..i]));
         if out.len() >= max {
-            out.truncate(max);
+            // `max` is a byte count: back off to a char boundary, or a
+            // multibyte char (or a lossy U+FFFD) straddling it panics.
+            let mut cut = max;
+            while !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut);
             break;
         }
         i += 1;
@@ -416,5 +422,47 @@ mod tests {
         b.extend_from_slice(&2i32.to_ne_bytes());
         b.extend_from_slice(b"/bin/node\0\0\0node\0server.js\0PATH=/x\0");
         assert_eq!(parse_procargs(&b, 100).unwrap(), "node server.js");
+    }
+
+    fn procargs(argv: &[&[u8]]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(argv.len() as i32).to_ne_bytes());
+        b.extend_from_slice(b"/bin/x\0\0");
+        for a in argv {
+            b.extend_from_slice(a);
+            b.push(0);
+        }
+        b
+    }
+
+    #[test]
+    fn procargs_cap_lands_on_a_char_boundary() {
+        // 2-, 3- and 4-byte chars, and an invalid byte (lossy U+FFFD, 3
+        // bytes), placed so every cut from just before to just after the
+        // char is tried: "x ab" is 4 bytes, the char starts at byte 4.
+        let cases: [(&[u8], &str); 4] = [("é".as_bytes(), "é"), ("€".as_bytes(), "€"), ("😀".as_bytes(), "😀"), (b"\xff", "\u{FFFD}")];
+        for (bytes, ch) in cases {
+            let mut arg = b"ab".to_vec();
+            arg.extend_from_slice(bytes);
+            arg.extend_from_slice(b"cd");
+            let b = procargs(&[b"x", &arg]);
+            let full = format!("x ab{ch}cd");
+            for max in 4..=4 + ch.len() {
+                let got = parse_procargs(&b, max).unwrap();
+                let want = if max == 4 + ch.len() { format!("x ab{ch}") } else { "x ab".to_string() };
+                assert_eq!(got, want, "{ch:?} max {max}");
+                assert!(got.len() <= max);
+            }
+            assert_eq!(parse_procargs(&b, 100).unwrap(), full);
+        }
+    }
+
+    #[test]
+    fn procargs_cap_inside_a_char_of_a_later_arg() {
+        // The joining space counts: the char straddles the cap in argv[2].
+        let b = procargs(&[b"node", b"a", "😀z".as_bytes()]);
+        assert_eq!(parse_procargs(&b, 9).unwrap(), "node a ");
+        assert_eq!(parse_procargs(&b, 11).unwrap(), "node a 😀");
+        assert_eq!(parse_procargs(&b, 0).unwrap(), "");
     }
 }

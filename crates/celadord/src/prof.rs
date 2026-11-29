@@ -311,7 +311,7 @@ impl Daemon {
         let jp = self.prof.judged.clone();
         let obs = {
             let table = self.sampler.table_mut();
-            celador_core::checks::profile::eval(now, table, &self.prof.day, &jp, &self.cfg, &self.prof.not_normal, self.self_pid)
+            celador_core::checks::profile::eval(now, table, &mut self.prof.day, &jp, &self.cfg, &self.prof.not_normal, self.self_pid)
         };
         let ran: Vec<&str> = celador_core::checks::profile::CHECKS.to_vec();
         self.reconcile(now, obs, &ran);
@@ -358,6 +358,9 @@ impl Daemon {
         let gen = self.prof.day.gen.wrapping_add(1);
         let cap = day_cap(&self.cfg);
         let old = std::mem::replace(&mut self.prof.day, DayAcc::new(today, now, cap, gen));
+        // Reported new programs stay reported until the profile has them
+        // (the recompute below drops those it has).
+        self.prof.day.new_seen = old.new_seen.clone();
         let path = format!("{}/{}.bin", self.prof.p.days, day::fmt_date(old.date));
         let note = format!("profile: {} saved as a digest ({} programs, {:.1} h of samples); recomputing", day::fmt_date(old.date), old.progs.len(), old.proc_s / 3600.0);
         self.w.io(IoJob::SaveDay { path, day: Box::new(old) });

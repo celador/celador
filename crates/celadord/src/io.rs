@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 /// A client reply the I/O thread builds (reads of the record and logs).
 #[derive(Clone, Debug)]
 pub enum Query {
-    Top { since_s: u64 },
+    /// `groups`: the panel's share list, built on the event thread from
+    /// the live process table (the I/O thread adds it to the reply as is).
+    Top { since_s: u64, groups: celador_core::json::J },
     Record { since_s: u64, md: bool, open: Vec<Finding> },
     Events { since_s: u64, min: Level, limit: usize },
     Postmortem { last: bool },
@@ -600,17 +602,24 @@ fn io_thread(
     let _ = ring.flush_checked();
 }
 
+/// Points per series in `top`'s reply (the panel's graphs are ~330 pt wide).
+const SERIES_POINTS: usize = 120;
+
 fn run_query(ring: &Ring, events_path: &str, pm_dir: &str, q: Query) -> Result<celador_core::json::J, String> {
     use celador_core::json;
     let now = celador_core::ffi::sys::now_ms();
     Ok(match q {
-        Query::Top { since_s } => {
-            let recs = ring.read_proc(now.saturating_sub(since_s * 1000), now);
+        Query::Top { since_s, groups } => {
+            let from = now.saturating_sub(since_s * 1000);
+            let recs = ring.read_proc(from, now);
             let (cpu, mem) = celador_core::report::top(&recs, 15);
+            let sys = ring.read_sys(from, now);
             json::obj(vec![
                 ("samples", json::u(recs.len() as u64)),
                 ("by_cpu", json::arr(cpu.iter().map(celador_core::report::top_row_json).collect())),
                 ("by_mem", json::arr(mem.iter().map(celador_core::report::top_row_json).collect())),
+                ("series", celador_core::report::series_json(&sys, &recs, SERIES_POINTS)),
+                ("groups", groups),
             ])
         }
         Query::Record { since_s, md, open } => {

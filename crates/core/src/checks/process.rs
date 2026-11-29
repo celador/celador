@@ -32,6 +32,9 @@ pub struct ProcChecks {
     /// VM memory settings (a VM's process is judged against its VM's
     /// configured guest memory).
     pub vm: crate::vmmem::VmMemory,
+    /// Memory pressure at the last system sample (1 normal, 2 warn, 4
+    /// critical): a local model server is a hog or a leak only above normal.
+    pub pressure: Option<u8>,
 }
 
 fn since(slot: &mut u64, hot: bool, now: u64) -> u64 {
@@ -77,6 +80,15 @@ fn long_running_candidate(p: &Proc, self_pid: i32) -> bool {
         && !p.in_app_bundle()
         && !classify::is_system_path(&p.path)
         && !classify::is_celador(p, self_pid)
+        // One of a catalog group (the iOS Simulator): the group is judged
+        // as one, never its members one by one.
+        && p.st.group.is_none()
+}
+
+/// A process's name in titles: a file named only by its version is named
+/// after its folder (Claude Code's `versions/2.1.328` is `claude`).
+fn nm(p: &Proc) -> &str {
+    crate::util::program_name(&p.name, &p.path)
 }
 
 /// The running Hermes gateway's identity: its session, coalition and
@@ -227,6 +239,17 @@ impl ProcChecks {
             // Under the ceiling (configured + margin): neither hog nor leak.
             let vm_ok = vm_mib.is_some_and(|m| table[i].footprint <= (m + cfg.vm_margin_mb) << 20);
             let vm_note = vm_mib.map(|m| format!("; its VM is configured for {}", crate::vmmem::fmt_mib(m))).unwrap_or_default();
+            // A local model server (catalog `model_server`) holds its loaded
+            // model by design: neither hog nor leak while memory pressure is
+            // normal. Above normal the usual rules apply and the title says
+            // what it is.
+            let model = table[i].st.model_server.clone();
+            let model_ok = model.is_some() && self.pressure == Some(1);
+            let model_is = model.as_ref().map(|m| format!(", the {m} local model server,")).unwrap_or_default();
+            let model_note = match (&model, self.pressure) {
+                (Some(_), Some(pr)) => format!(" with memory pressure {}", crate::sample::pressure_name(pr)),
+                _ => String::new(),
+            };
             let p = &mut table[i];
 
             // Restart loops: launchd keeps starting the same program.
@@ -250,7 +273,7 @@ impl ProcChecks {
                         "leftover",
                         p,
                         Level::Warning,
-                        format!("Leftover {} (nothing owns it any more) running for {}, {}", p.name, fmt_duration(age), fmt_bytes(p.footprint)),
+                        format!("Leftover {} (nothing owns it any more) running for {}, {}", nm(p), fmt_duration(age), fmt_bytes(p.footprint)),
                     )
                     .lasting(age)
                     .metric(p.footprint as f64 / mb),
@@ -264,44 +287,45 @@ impl ProcChecks {
                 && p.st.known == Some(false)
                 && !parent_known
             {
-                out.push(
-                    proc_obs("long_running", p, Level::Info, format!("{} has been running for {} (not a known service)", p.name, fmt_duration(age)))
-                        .lasting(age),
-                );
+                let mut o = proc_obs("long_running", p, Level::Info, format!("{} has been running for {} (not a known service)", nm(p), fmt_duration(age))).lasting(age);
+                o.program = nm(p).to_string();
+                out.push(o);
             }
 
             if p.restricted {
                 continue;
             }
 
-            let d = since(&mut p.st.cpu_hot_since, p.cpu_pct > cfg.runaway_cpu_pct, now);
+            // Hysteresis: a reported runaway holds until it drops under runaway_cpu_clear_pct.
+            let reported = p.st.cpu_hot_since != 0 && now.saturating_sub(p.st.cpu_hot_since) / 1000 >= cfg.runaway_s;
+            let d = since(&mut p.st.cpu_hot_since, p.cpu_pct > cfg.runaway_cpu_pct || reported && p.cpu_pct > cfg.runaway_cpu_clear_pct, now);
             if d >= cfg.runaway_s && p.st.cpu_hot_since != 0 {
                 out.push(
-                    proc_obs("runaway_cpu", p, Level::Warning, format!("{} using {:.0}% CPU for {}", p.name, p.cpu_pct, fmt_duration(d)))
+                    proc_obs("runaway_cpu", p, Level::Warning, format!("{} using {:.0}% CPU for {}", nm(p), p.cpu_pct, fmt_duration(d)))
                         .metric(p.cpu_pct)
                         .lasting(d),
                 );
             }
 
-            if p.footprint >= cfg.hog_mb * 1024 * 1024 && !vm_ok {
+            if p.footprint >= cfg.hog_mb * 1024 * 1024 && !vm_ok && !model_ok {
                 // An interpreter is named with what it runs (the fingerprint
                 // stays the program's name). A per-program check, so "This
                 // is normal" applies (the MLX server holding its model).
                 let who = match KnownServices::needs_args(p).then(|| p.args()).and_then(|a| classify::script_name(&p.name, &a)) {
-                    Some(s) => format!("{} ({s})", p.name),
-                    None => p.name.to_string(),
+                    Some(s) => format!("{} ({s})", nm(p)),
+                    None => nm(p).to_string(),
                 };
-                out.push(proc_obs("hog", p, Level::Warning, format!("{who} holds {} of memory{vm_note}", fmt_bytes(p.footprint))).metric(p.footprint as f64 / mb).verdict_actions());
+                out.push(proc_obs("hog", p, Level::Warning, format!("{who}{model_is} holds {} of memory{vm_note}{model_note}", fmt_bytes(p.footprint))).metric(p.footprint as f64 / mb).verdict_actions());
             }
 
             // Leak: steady growth across the history window.
-            if let Some((growth_mb, span_s, rate)) = leak_rate(p, cfg).filter(|_| !vm_ok) {
+            if let Some((growth_mb, span_s, rate)) = leak_rate(p, cfg).filter(|_| !vm_ok && !model_ok) {
                 out.push(
                     proc_obs(
                         "leak",
                         p,
                         Level::Warning,
-                        format!("{} grew {} in {} ({:.1} GB/hour){vm_note}", p.name, fmt_bytes((growth_mb * mb) as u64), fmt_duration(span_s), rate / 1024.0),
+                        format!("{}{model_is} grew {} in {} ({:.1} GB/hour){vm_note}{model_note}", nm(p), fmt_bytes((growth_mb * mb) as u64), fmt_duration(span_s), rate / 1024.0),
                     )
                     .metric(rate)
                     .lasting(span_s),
@@ -311,7 +335,7 @@ impl ProcChecks {
             let d = since(&mut p.st.io_hot_since, p.disk_bps > cfg.io_mb_per_s * mb, now);
             if d >= cfg.io_s && p.st.io_hot_since != 0 {
                 out.push(
-                    proc_obs("io", p, Level::Warning, format!("{} doing {:.0} MB/s disk I/O for {}", p.name, p.disk_bps / mb, fmt_duration(d)))
+                    proc_obs("io", p, Level::Warning, format!("{} doing {:.0} MB/s disk I/O for {}", nm(p), p.disk_bps / mb, fmt_duration(d)))
                         .metric(p.disk_bps / mb)
                         .lasting(d),
                 );
@@ -320,7 +344,7 @@ impl ProcChecks {
             let d = since(&mut p.st.wake_hot_since, p.wakeups_ps > cfg.wakeups_per_s, now);
             if d >= cfg.wakeups_s && p.st.wake_hot_since != 0 {
                 out.push(
-                    proc_obs("wakeups", p, Level::Warning, format!("{} waking the CPU {:.0} times a second for {}", p.name, p.wakeups_ps, fmt_duration(d)))
+                    proc_obs("wakeups", p, Level::Warning, format!("{} waking the CPU {:.0} times a second for {}", nm(p), p.wakeups_ps, fmt_duration(d)))
                         .metric(p.wakeups_ps)
                         .lasting(d),
                 );
@@ -340,7 +364,7 @@ impl ProcChecks {
         for ((path, uid), q) in &self.restarts {
             if q.len() as u64 >= cfg.restart_loop_count {
                 let name = crate::util::basename(path);
-                let mut o = Observation::new("restart_loop", name, Level::Warning, format!("{name} restarted {} times in {}", q.len(), fmt_duration(cfg.restart_loop_window_s)))
+                let mut o = Observation::new("restart_loop", name, Level::Warning, format!("{} restarted {} times in {}", crate::util::program_name(name, path), q.len(), fmt_duration(cfg.restart_loop_window_s)))
                     .metric(q.len() as f64)
                     .detail(path.to_string());
                 o.uid = *uid;
@@ -394,6 +418,28 @@ mod tests {
         assert!(f.actions.contains(&"force-quit"));
         t[0].cpu_pct = 10.0;
         assert!(has(&run(&mut c, T0 + 615_000, &mut t), "runaway_cpu").is_none());
+    }
+
+    #[test]
+    fn a_reported_runaway_holds_until_it_drops_under_the_clear_level() {
+        // mediaanalysisd on 2026-11-20: 179% for 10 minutes, then dips to 95%
+        // and 75%, closing and reopening.
+        let mut c = ProcChecks::default();
+        let mut t = vec![young(10, "burn", T0)];
+        t[0].cpu_pct = 75.0;
+        assert!(has(&run(&mut c, T0, &mut t), "runaway_cpu").is_none());
+        assert!(has(&run(&mut c, T0 + 700_000, &mut t), "runaway_cpu").is_none(), "75% never opens one");
+        t[0].cpu_pct = 99.0;
+        run(&mut c, T0 + 715_000, &mut t);
+        assert_eq!(has(&run(&mut c, T0 + 1_315_000, &mut t), "runaway_cpu"), Some(Level::Warning));
+        t[0].cpu_pct = 75.0;
+        let o = run(&mut c, T0 + 1_330_000, &mut t);
+        assert_eq!(has(&o, "runaway_cpu"), Some(Level::Warning), "a dip to 75% holds it");
+        assert!(o.iter().any(|x| x.check == "runaway_cpu" && x.duration_s == 615), "the duration keeps counting");
+        t[0].cpu_pct = 55.0;
+        assert!(has(&run(&mut c, T0 + 1_345_000, &mut t), "runaway_cpu").is_none(), "under 60% it clears");
+        t[0].cpu_pct = 75.0;
+        assert!(has(&run(&mut c, T0 + 1_360_000, &mut t), "runaway_cpu").is_none(), "and needs 80% again to start");
     }
 
     #[test]
@@ -464,6 +510,87 @@ mod tests {
         t[0].st.args = Some(Arc::from("/opt/big/big --serve /data"));
         let o = run(&mut ProcChecks::default(), T0, &mut t);
         assert_eq!(o.iter().find(|x| x.check == "hog").unwrap().title, "big holds 7.0 GB of memory");
+    }
+
+    #[test]
+    fn a_local_model_server_is_no_hog_or_leak_while_memory_pressure_is_normal() {
+        // Real case (2026-11-19): Ollama's llama-server, ~36 GB per model
+        // load, opened a hog four times in 31 minutes with pressure normal.
+        let cat = crate::tier::Catalog::parse(include_str!("../../../../catalog/catalog.json"), &["/Users/alice".to_string()]).unwrap();
+        let llama = || {
+            let mut p = young(21615, "llama-server", T0);
+            p.path = Arc::from("/Applications/Ollama.app/Contents/Resources/llama-server");
+            p.uid = 502;
+            p.footprint = 36 << 30;
+            vec![p]
+        };
+        let mut t = llama();
+        classify::mark_model_servers(&mut t, &cat, &cfg(), 1);
+        assert_eq!(t[0].st.model_server.as_deref(), Some("Ollama"));
+        let mut c = ProcChecks { pressure: Some(1), ..Default::default() };
+        let o = run(&mut c, T0, &mut t);
+        assert!(o.is_empty(), "pressure normal: nothing opens: {o:?}");
+        // Warn pressure: the usual rule, and the title says what it is.
+        c.pressure = Some(2);
+        let o = run(&mut c, T0 + 15_000, &mut t);
+        let h = o.iter().find(|x| x.check == "hog").expect("hog under warn pressure");
+        assert_eq!(h.title, "llama-server, the Ollama local model server, holds 36.0 GB of memory with memory pressure warn");
+        assert_eq!(h.level, Level::Warning);
+        assert!(h.fingerprint().starts_with("hog|llama-server|502|"), "{}", h.fingerprint());
+        // Unknown pressure is not normal: the usual rule.
+        c.pressure = None;
+        assert_eq!(has(&run(&mut c, T0 + 30_000, &mut t), "hog"), Some(Level::Warning));
+        // Not a model server: a hog under normal pressure as before.
+        let mut t = llama();
+        t[0].path = Arc::from("/opt/big/llama-server");
+        classify::mark_model_servers(&mut t, &cat, &cfg(), 1);
+        assert_eq!(t[0].st.model_server, None);
+        let o = run(&mut ProcChecks { pressure: Some(1), ..Default::default() }, T0, &mut t);
+        assert_eq!(o.iter().find(|x| x.check == "hog").unwrap().title, "llama-server holds 36.0 GB of memory");
+
+        // Leak (f411 "grew 8.4 GB in 30m"): none while normal, the usual
+        // rule under warn.
+        let mut c = ProcChecks { pressure: Some(1), ..Default::default() };
+        let mut t = llama();
+        t[0].footprint = 1 << 30;
+        classify::mark_model_servers(&mut t, &cat, &cfg(), 1);
+        let mut leak = None;
+        for k in 0..=12u64 {
+            let now = T0 + k * 300_000;
+            t[0].footprint = (1u64 << 30) + k * (512 << 20);
+            let fp = t[0].footprint;
+            t[0].st.leak.push(now, fp, 300_000);
+            classify::mark_model_servers(&mut t, &cat, &cfg(), 1);
+            if k == 8 {
+                c.pressure = Some(4);
+            }
+            let o = run(&mut c, now, &mut t);
+            if k < 8 {
+                assert!(o.is_empty(), "k={k}: {o:?}");
+            } else if let Some(l) = o.iter().find(|x| x.check == "leak") {
+                leak = Some(l.title.clone());
+                break;
+            }
+        }
+        let leak = leak.expect("a leak under critical pressure");
+        assert!(leak.starts_with("llama-server, the Ollama local model server, grew "), "{leak}");
+        assert!(leak.ends_with(" with memory pressure critical"), "{leak}");
+
+        // mlx_lm.server in uv's Python, matched by its command.
+        let mut t = vec![young(971, "python3.14", T0)];
+        t[0].path = Arc::from("/Users/alice/.local/share/uv/python/cpython-3.14.0-macos-aarch64-none/bin/python3.14");
+        t[0].footprint = 19112 << 20;
+        t[0].st.args = Some(Arc::from("/Users/alice/.local/share/uv/tools/mlx-lm/bin/python /Users/alice/.local/bin/mlx_lm.server --model example-model --port 8899"));
+        classify::mark_model_servers(&mut t, &cat, &cfg(), 1);
+        assert_eq!(t[0].st.model_server.as_deref(), Some("MLX LM"));
+        assert!(run(&mut ProcChecks { pressure: Some(1), ..Default::default() }, T0, &mut t).is_empty());
+        let o = run(&mut ProcChecks { pressure: Some(2), ..Default::default() }, T0, &mut t);
+        assert_eq!(o.iter().find(|x| x.check == "hog").unwrap().title, "python3.14 (mlx_lm.server), the MLX LM local model server, holds 18.7 GB of memory with memory pressure warn");
+        // A small process is not decided yet (its command isn't read).
+        let mut t = vec![young(972, "python3.14", T0)];
+        t[0].footprint = 50 << 20;
+        classify::mark_model_servers(&mut t, &cat, &cfg(), 1);
+        assert_eq!((t[0].st.model_gen, t[0].st.args.is_none()), (0, true));
     }
 
     #[test]
@@ -593,6 +720,38 @@ mod tests {
         assert_eq!(l[0].level, Level::Info);
         let o = run(&mut c, T0 + 40 * 3_600_000, &mut t);
         assert_eq!(has(&o, "long_running"), Some(Level::Info), "never a warning, however long");
+    }
+
+    #[test]
+    fn simulator_processes_are_never_long_running_and_a_version_named_one_is_titled_after_its_folder() {
+        let cat = crate::tier::Catalog::parse(include_str!("../../../../catalog/catalog.json"), &["/Users/alice".to_string()]).unwrap();
+        let mk = |pid: i32, path: &str| {
+            let mut p = Proc::fake(pid, crate::util::basename(path));
+            p.path = Arc::from(path);
+            p.ppid = 400;
+            p.start_us = (T0 - 30 * 3_600_000) * 1000;
+            p
+        };
+        let mut t = vec![
+            mk(40, "/private/var/run/com.apple.security.cryptexd/mnt/com.apple.iPhoneOS.SimulatorRuntime-v24.1.434.0.X/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.0.simruntime/Contents/Resources/RuntimeRoot/usr/libexec/xpcproxy_sim"),
+            mk(41, "/Library/Developer/CoreSimulator/Volumes/iOS_23F77/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 26.5.simruntime/Contents/Resources/RuntimeRoot/System/Library/Frameworks/StoreKit.framework/Support/storekitd"),
+            mk(42, "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Resources/Platforms/iphoneos/usr/libexec/dtdeviceinfod"),
+            mk(43, "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/XPCServices/SimLaunchHost.arm64.xpc/Contents/MacOS/SimLaunchHost.arm64"),
+            mk(44, "/Library/Developer/PrivateFrameworks/CoreDevice.framework/Versions/A/XPCServices/CoreDeviceService.xpc/Contents/MacOS/CoreDeviceService"),
+            mk(45, "/Users/alice/Library/Developer/XCTestDevices/B898/data/Containers/Bundle/Application/1C90/Ficha.app/Ficha"),
+            mk(46, "/Users/alice/.local/share/claude/versions/2.1.328"),
+            mk(47, "/opt/x/bin/plain"),
+        ];
+        classify::mark_groups(&mut t, &cat, 1);
+        assert!(t[..6].iter().all(|p| p.st.group.as_deref() == Some("iOS Simulator (Xcode)")), "{:?}", t.iter().map(|p| &p.st.group).collect::<Vec<_>>());
+        let mut c = ProcChecks::default();
+        let o = run(&mut c, T0, &mut t);
+        let l: Vec<_> = o.iter().filter(|x| x.check == "long_running").collect();
+        assert_eq!(l.iter().map(|x| x.pid).collect::<Vec<_>>(), vec![46, 47], "{l:?}");
+        assert!(l[0].title.starts_with("claude has been running for 1d 6h"), "{}", l[0].title);
+        assert_eq!(l[0].program, "claude");
+        assert_eq!(l[0].path, "/Users/alice/.local/share/claude/versions/2.1.328");
+        assert!(l[1].title.starts_with("plain has been running"), "{}", l[1].title);
     }
 
     #[test]

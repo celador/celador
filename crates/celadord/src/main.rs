@@ -131,8 +131,17 @@ fn groups_dump() {
     sampler.sample(now, sys::uptime_ns(), 60_000);
     let pol = KillPolicy { self_pid: sys::getpid(), protect: cfg.protect.clone(), dev: false, registered: Default::default() };
     let table = sampler.table();
+    let t0 = sys::uptime_ns();
     let mut g = celador_core::groups::build(table, &cfg, &pol, now);
-    g.sort_by(|a, b| b.mem.cmp(&a.mem));
+    let build_us = (sys::uptime_ns() - t0) / 1000;
+    // What the load, memory pressure and swap growth findings would name.
+    let mut name = |uid: u32| sys::user_name(uid).unwrap_or_else(|| format!("user {uid}"));
+    for r in [celador_core::emergency::Resource::Memory, celador_core::emergency::Resource::Cpu] {
+        let w = celador_core::who::top(&g, table, r, celador_core::who::TOP, &mut name);
+        println!("{}", celador_core::who::detail(&w, r));
+    }
+    println!("(groups built in {:.1} ms)\n", build_us as f64 / 1000.0);
+    g.sort_by_key(|a| std::cmp::Reverse(a.mem));
     let mut by_how: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
     for x in &g {
         let e = by_how.entry(x.how).or_default();
@@ -144,7 +153,7 @@ fn groups_dump() {
         println!("  by {how}: {n} groups, {m} processes");
     }
     println!("\n{:<34} {:<12} {:>9} {:>7} {:>7}  never-signalled members", "group (owner)", "formed by", "memory", "CPU%", "procs");
-    if let Some(name) = std::env::var("CELADOR_GROUP").ok() {
+    if let Ok(name) = std::env::var("CELADOR_GROUP") {
         for x in g.iter().filter(|x| x.name == name) {
             for &m in &x.members {
                 let p = &table[m];
@@ -328,6 +337,7 @@ fn run(a: Args) -> i32 {
 
     let mut store = FindingStore::new(&cfg.ignores);
     store.close_grace_ms = (cfg.proc_interval_s * 1000 + 5000).max(20_000);
+    store.set_quiet(cfg.quiet_period_s, &cfg.quiet_checks);
     let st = state::State::load(&paths.state, &mut store);
     let boot_session = sys::boot_session_uuid().unwrap_or_default();
     let prev = Session::load(&paths.session);
@@ -402,6 +412,7 @@ fn run(a: Args) -> i32 {
         suspended_dirty: true,
         sysc: Default::default(),
         procc: Default::default(),
+        proc_obs: None,
         jobc: Default::default(),
         repc: Default::default(),
         logc: Default::default(),
@@ -434,6 +445,7 @@ fn run(a: Args) -> i32 {
         distress_report: None,
         late_streak: 0,
         busy_until_up: 0,
+        own_cpu: Default::default(),
         console_uid: sys::console_uid(),
         power: (None, None),
         power_next_up: 0,
@@ -466,6 +478,9 @@ fn run(a: Args) -> i32 {
         sample_us_last: 0,
         sample_us_max: 0,
         proc_ticks: 0,
+        who: None,
+        accounts: Default::default(),
+        emergency_top: None,
         sample_allocs: 0,
         sys_us_last: 0,
         lat_sys: Default::default(),
@@ -506,8 +521,10 @@ fn run(a: Args) -> i32 {
     }
 
     // Findings restored from state.json were judged by the build that ran
-    // before: re-judge the crash ones against their reports' dates.
+    // before: re-judge the crash ones against their reports' dates, and the
+    // session-end ones against the evidence they record.
     d.close_stale_restored_reports();
+    d.reclassify_restored_ends();
     d.rescan();
     d.open_report_dirs();
     // The first report scan: files since the last session's last sample

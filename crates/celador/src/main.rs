@@ -49,7 +49,7 @@ usage: celador [--socket PATH | --dev-dir DIR] [--json] <command>
   start
 
   dev register <pid>...          (dev daemon only) mark test processes the emergency may act on
-  dev inject <memory|cpu|screen|starved|reports|record|all> on|off
+  dev inject <memory|cpu|screen|starved|reports|pressure|record|all> on|off
 
 No command changes the config: an admin does that with sudo
 (`sudo /usr/local/libexec/celadord set-config KEY VALUE`).
@@ -354,6 +354,9 @@ fn main() {
             let un = json::str_list(&em, "unavailable").unwrap_or_default();
             if !un.is_empty() {
                 println!("    unavailable: {}", un.join("; "));
+            }
+            if let Some(t) = json::get_str(&em, "top") {
+                println!("    {t}");
             }
             if let Some(sm) = json::get_str(&em, "summary") {
                 println!("    {sm}");

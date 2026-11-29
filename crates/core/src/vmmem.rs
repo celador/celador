@@ -65,7 +65,7 @@ pub fn parse_size_mib(v: &str) -> Option<u64> {
         "t" | "tb" | "tib" => n * 1024.0 * 1024.0,
         _ => return None,
     };
-    (mib >= 1.0 && mib < 1e9).then(|| mib.round() as u64)
+    (1.0..1e9).contains(&mib).then(|| mib.round() as u64)
 }
 
 /// Docker Desktop's memory, MiB: `MemoryMiB` (settings-store.json) or
@@ -73,7 +73,7 @@ pub fn parse_size_mib(v: &str) -> Option<u64> {
 pub fn parse_docker(text: &str) -> Option<u64> {
     let v = crate::json::parse(text).ok()?;
     let m = crate::json::get_f64(&v, "MemoryMiB").or_else(|| crate::json::get_f64(&v, "memoryMiB"))?;
-    (m >= 1.0 && m < 1e9).then(|| m.round() as u64)
+    (1.0..1e9).contains(&m).then(|| m.round() as u64)
 }
 
 /// The value of an unindented `key:` line, unquoted, comment stripped.
@@ -258,7 +258,7 @@ fn read_bounded(path: &Path) -> Option<String> {
 
 /// "6 GB" for a whole number of GiB, else "6.5 GB" / "512 MB".
 pub fn fmt_mib(mib: u64) -> String {
-    if mib >= 1024 && mib % 1024 == 0 {
+    if mib >= 1024 && mib.is_multiple_of(1024) {
         format!("{} GB", mib / 1024)
     } else {
         crate::util::fmt_bytes(mib << 20)

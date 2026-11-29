@@ -7,3 +7,6 @@ edition.workspace = true
 celador-core = { path = "../core" }
 libc.workspace = true
 tinyjson.workspace = true
+
+[lints]
+workspace = true

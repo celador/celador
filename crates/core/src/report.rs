@@ -2,7 +2,7 @@
 //! markdown, and the postmortem.
 
 use crate::events::read_events;
-use crate::findings::{Finding, Level};
+use crate::findings::{Event, Finding, Level};
 use crate::json::{self, J};
 use crate::ring::{ProcRec, Ring, SysRec};
 use crate::util::{fmt_hm, fmt_time};
@@ -45,7 +45,7 @@ pub fn top(recs: &[ProcRec], n: usize) -> (Vec<TopRow>, Vec<TopRow>) {
     by_cpu.sort_by(|a, b| b.avg_cpu.partial_cmp(&a.avg_cpu).unwrap_or(std::cmp::Ordering::Equal));
     by_cpu.truncate(n);
     let mut by_mem = rows;
-    by_mem.sort_by(|a, b| b.max_mem_mb.cmp(&a.max_mem_mb));
+    by_mem.sort_by_key(|r| std::cmp::Reverse(r.max_mem_mb));
     by_mem.truncate(n);
     (by_cpu, by_mem)
 }
@@ -143,6 +143,43 @@ pub fn record_json(ring: &Ring, from: u64, to: u64) -> J {
     ])
 }
 
+/// The last hour (or `from`..) as two short series for the menu bar app's
+/// graphs (`top`'s `series`): `sys`, system records evenly downsampled to
+/// at most `max` points (load, memory used and total, swap used, free disk;
+/// null when unknown), and `cpu`, each process record's recorded processes'
+/// CPU summed, as a percent of all cores (`ncpu` from the system records;
+/// null when no record says how many cores there are). The record keeps the
+/// top 15 processes by CPU, memory and disk I/O, so `cpu` is what those
+/// used: close to the machine's total when it is busy, a little under it
+/// when the load is spread over many small processes.
+pub fn series_json(sys: &[SysRec], procs: &[ProcRec], max: usize) -> J {
+    let ncpu = sys.iter().rev().map(|r| r.ncpu).find(|&n| n > 0);
+    let opt_mb = |x: u32| crate::ring::known(x).map(|v| json::u(v as u64)).unwrap_or(J::Null);
+    let sysj: Vec<J> = downsample(sys, max)
+        .iter()
+        .map(|r| {
+            json::obj(vec![
+                ("t", json::u(r.t_ms)),
+                ("load", opt_f(r.load[0])),
+                ("mem_used_mb", opt_mb(r.mem_used_mb)),
+                ("mem_total_mb", opt_mb(r.mem_total_mb)),
+                ("swap_used_mb", opt_mb(r.swap_used_mb)),
+                ("disk_free_mb", opt_mb(r.disk_free_mb)),
+                ("disk_free_pct", opt_f(r.disk_free_pct)),
+            ])
+        })
+        .collect();
+    let cpuj: Vec<J> = downsample(procs, max)
+        .iter()
+        .map(|r| {
+            let sum: f64 = r.procs.iter().map(|e| e.cpu_pct as f64).filter(|c| c.is_finite()).sum();
+            let pct = ncpu.map(|n| json::n((sum / n as f64 * 10.0).round() / 10.0)).unwrap_or(J::Null);
+            json::obj(vec![("t", json::u(r.t_ms)), ("pct", pct)])
+        })
+        .collect();
+    json::obj(vec![("ncpu", ncpu.map(|n| json::u(n as u64)).unwrap_or(J::Null)), ("sys", json::arr(sysj)), ("cpu", json::arr(cpuj))])
+}
+
 fn md_sys_table(sys: &[SysRec], rows: usize) -> String {
     let mut s = String::from("| time | load 1/5/15 | memory | swap used | swap-outs/s | available RAM | free disk | processes | new procs/s | power | timer late |\n|---|---|---|---|---|---|---|---|---|---|---|\n");
     let picked = downsample(sys, rows);
@@ -197,8 +234,25 @@ fn md_findings(f: &[&Finding]) -> String {
     let mut s = String::new();
     for x in f {
         s.push_str(&format!("- **{}** [{}] {} — since {} (`{}`)\n", x.level.name(), x.id, x.title, fmt_time(x.opened_ms), x.fp));
+        if let Some(t) = crate::who::part_of(&x.detail) {
+            s.push_str(&format!("  - {t}\n"));
+        }
     }
     s
+}
+
+/// Who held the pressured resource last, as the record has it: the newest
+/// "Top memory: …" / "Top CPU: …" in an event (a possible hang, a confirmed
+/// emergency), else in an open finding's detail (load, memory pressure, swap
+/// growth).
+fn last_top(ev: &[Event], open: &[&Finding]) -> Option<String> {
+    if let Some((t, x)) = ev.iter().rev().find_map(|e| crate::who::part_of(&e.msg).map(|x| (e.t_ms, x))) {
+        return Some(format!("{x} (at {})", fmt_hm(t)));
+    }
+    open.iter()
+        .filter_map(|f| crate::who::part_of(&f.detail).map(|x| (f.seen_ms, x, f.check.as_str())))
+        .max_by_key(|x| x.0)
+        .map(|(t, x, check)| format!("{x} (at {}, {check})", fmt_hm(t)))
 }
 
 /// The "Open record, last 30 minutes" report.
@@ -256,7 +310,8 @@ pub fn write_postmortem(dir: &str, ring: &Ring, events_path: &str, open: &[&Find
         s.push_str(&format!("- Power at the end: {}; on battery in Low Power Mode in {lpm_battery} of {} samples.\n", power_cell(b), sys.len()));
         let dbg = read_events(events_path, from, Level::Debug, 5000);
         let beat = dbg.iter().rev().find(|e| e.msg.starts_with("gateway heartbeat"));
-        s.push_str(&format!("- Hermes gateway's last heartbeat seen: {}.\n\n", beat.map(|e| e.msg.trim_start_matches("gateway heartbeat ").to_string()).unwrap_or_else(|| "none in the window".into())));
+        s.push_str(&format!("- Hermes gateway's last heartbeat seen: {}.\n", beat.map(|e| e.msg.trim_start_matches("gateway heartbeat ").to_string()).unwrap_or_else(|| "none in the window".into())));
+        s.push_str(&format!("- Who held the pressured resource last: {}.\n\n", last_top(&ev, open).unwrap_or_else(|| "not recorded (no load, memory or swap warning, and no suspected hang)".into())));
     } else {
         s.push_str("No samples were recorded in this window.\n\n");
     }
@@ -343,6 +398,23 @@ mod tests {
     }
 
     #[test]
+    fn the_series_sums_recorded_cpu_over_all_cores_and_keeps_unknown_as_null() {
+        let e = |pid, cpu| ProcEntry { pid, uid: 501, cpu_pct: cpu, threads: 1, mem_mb: 1, disk_kbps: 0, wakeups: 0, name: "x".into() };
+        let procs = vec![ProcRec { t_ms: 10, restricted: 0, procs: vec![e(1, 900.0), e(2, 180.0)] }];
+        let sys = vec![SysRec { t_ms: 5, load: [3.0, 1.0, 1.0], ncpu: 18, mem_used_mb: 1000, mem_total_mb: 65536, swap_used_mb: crate::ring::UNKNOWN32, ..Default::default() }];
+        let j = series_json(&sys, &procs, 120);
+        assert_eq!(json::get_u64(&j, "ncpu"), Some(18));
+        let cpu = json::get_arr(&j, "cpu").unwrap();
+        assert_eq!(json::get_f64(&cpu[0], "pct"), Some(60.0));
+        let s0 = &json::get_arr(&j, "sys").unwrap()[0];
+        assert_eq!(json::get_u64(s0, "mem_total_mb"), Some(65536));
+        assert_eq!(json::get(s0, "swap_used_mb"), Some(&J::Null));
+        // No system record: the core count is unknown, so is the CPU share.
+        let j = series_json(&[], &procs, 120);
+        assert_eq!(json::get(&json::get_arr(&j, "cpu").unwrap()[0], "pct"), Some(&J::Null));
+    }
+
+    #[test]
     fn writes_a_postmortem_file() {
         let dir = std::env::temp_dir().join(format!("celador-pm-{}", std::process::id()));
         let d = dir.to_string_lossy().into_owned();
@@ -390,8 +462,50 @@ mod tests {
         assert!(text.contains("on battery in Low Power Mode in 20 of 20 samples"), "{text}");
         assert!(text.contains("Hermes gateway's last heartbeat seen: (user 501): 2026-11-17 16:21:42"), "{text}");
         assert!(text.contains("Power changed: battery, Low Power Mode on"));
-        assert_eq!(text.matches("Account on screen changed").count() >= 3, true);
+        assert!(text.matches("Account on screen changed").count() >= 3);
         assert!(text.contains("## Account switches") && text.contains("Repeated account switching: 3 changes"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_postmortem_says_who_held_the_pressured_resource() {
+        use crate::events::EventLog;
+        let dir = std::env::temp_dir().join(format!("celador-pm3-{}", std::process::id()));
+        let d = dir.to_string_lossy().into_owned();
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let t0 = 1_800_000_000_000u64;
+        let mut ring = Ring::open(&format!("{d}/ring.bin"), 100, 10).unwrap();
+        for i in 0..20u64 {
+            ring.push_sys(&SysRec { t_ms: t0 + i * 5000, load: [990.0, 800.0, 500.0], pressure: 2, ..Default::default() });
+        }
+        let f = Finding::from_json(&json::obj(vec![
+            ("id", json::s("f430")),
+            ("fingerprint", json::s("memory_pressure|memory|-|")),
+            ("check", json::s("memory_pressure")),
+            ("level", json::s("warning")),
+            ("title", json::s("Memory pressure at warn for 5m; top: llama-server x2, colima, mago x5")),
+            ("detail", json::s("Top memory: llama-server x2 (bob) 46.6 GB, colima (bob) 16.4 GB, mago x5 (bob) 17.0 GB")),
+            ("seen_ms", json::u(t0 + 60_000)),
+        ]))
+        .unwrap();
+        let ev_path = format!("{d}/events.log");
+        // Only the finding: the summary names its top groups, and the
+        // findings list repeats them under the finding.
+        let path = write_postmortem(&format!("{d}/postmortems"), &ring, &ev_path, &[&f], t0 + 95_000, "test", &[]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("- Who held the pressured resource last: Top memory: llama-server x2 (bob) 46.6 GB, colima (bob) 16.4 GB, mago x5 (bob) 17.0 GB (at "), "{text}");
+        assert!(text.contains(", memory_pressure).\n"), "{text}");
+        assert!(text.contains("\n  - Top memory: llama-server x2"), "{text}");
+        // A later possible hang event wins.
+        let mut log = EventLog::open(&ev_path, 1_000_000);
+        log.append(&Event::new(t0 + 80_000, Level::Warning, "emergency", "Possible hang: daemon starved. Top memory: llama-server x2 (bob) 47.0 GB".into()));
+        drop(log);
+        let path = write_postmortem(&format!("{d}/postmortems2"), &ring, &ev_path, &[&f], t0 + 95_000, "test", &[]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("- Who held the pressured resource last: Top memory: llama-server x2 (bob) 47.0 GB (at "), "{text}");
+        let none = write_postmortem(&format!("{d}/postmortems3"), &ring, &format!("{d}/none.log"), &[], t0 + 95_000, "test", &[]).unwrap();
+        assert!(std::fs::read_to_string(&none).unwrap().contains("Who held the pressured resource last: not recorded"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

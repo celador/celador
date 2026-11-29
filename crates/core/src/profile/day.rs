@@ -236,6 +236,21 @@ pub const NOT_IN_PROFILE: u32 = u32::MAX - 1;
 pub const FP_CAP: usize = 256;
 pub const LOG_CAP: usize = 512;
 pub const CRASH_CAP: usize = 256;
+pub const NEW_SEEN_CAP: usize = 1024;
+
+/// A program reported as never seen before (`new_program`), with the one
+/// process that was reported. Once a (path, user) is here it is never
+/// "new" again: another process of it opens nothing (verify 2026-11-19:
+/// ghostty for 502 opened six times in 20 min). Kept in today's record (so
+/// a daemon restart keeps it) and carried into the next day until the
+/// profile has the program.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewSeen {
+    pub path: String,
+    pub uid: u32,
+    pub pid: i32,
+    pub start_us: u64,
+}
 
 pub struct DayAcc {
     /// Local date, yyyymmdd.
@@ -257,6 +272,8 @@ pub struct DayAcc {
     pub logs: Vec<LogAcc>,
     pub fps: Vec<FpDay>,
     pub crashes: Vec<CrashDay>,
+    /// Programs reported as never seen before (see `NewSeen`).
+    pub new_seen: Vec<NewSeen>,
     /// Programs dropped at the cap today.
     pub evicted: u32,
     last_swap: Option<(u64, u64)>,
@@ -285,11 +302,29 @@ impl DayAcc {
             logs: Vec::new(),
             fps: Vec::new(),
             crashes: Vec::new(),
+            new_seen: Vec::new(),
             evicted: 0,
             last_swap: None,
             seq: 0,
             scratch: Vec::with_capacity(2048),
         }
+    }
+
+    /// The program's `new_program` record, when it has been reported.
+    pub fn new_seen(&self, path: &str, uid: u32) -> Option<&NewSeen> {
+        self.new_seen.iter().find(|s| s.uid == uid && s.path == path)
+    }
+
+    /// Remember a program reported as never seen before (the oldest record
+    /// goes at the cap).
+    pub fn mark_new_seen(&mut self, path: &str, uid: u32, pid: i32, start_us: u64) {
+        if self.new_seen(path, uid).is_some() {
+            return;
+        }
+        if self.new_seen.len() >= NEW_SEEN_CAP {
+            self.new_seen.remove(0);
+        }
+        self.new_seen.push(NewSeen { path: path.to_string(), uid, pid, start_us });
     }
 
     pub fn lookup(&self, path: &str, uid: u32) -> Option<usize> {
@@ -605,6 +640,14 @@ impl DayAcc {
             w.u32(c.count);
             w.u32(c.uf);
         }
+        // Appended after the crashes: older readers stop before it.
+        w.u32(self.new_seen.len() as u32);
+        for n in &self.new_seen {
+            w.str(&n.path);
+            w.u32(n.uid);
+            w.u32(n.pid as u32);
+            w.u64(n.start_us);
+        }
         w.b
     }
 
@@ -667,6 +710,13 @@ impl DayAcc {
         for _ in 0..n {
             d.crashes.push(CrashDay { name: r.str()?, uid: r.u32()?, count: r.u32()?, uf: r.u32()? });
         }
+        // Files from builds before the new_program record end here.
+        if !r.at_end() {
+            let n = r.count(NEW_SEEN_CAP)?;
+            for _ in 0..n {
+                d.new_seen.push(NewSeen { path: r.str()?, uid: r.u32()?, pid: r.u32()? as i32, start_us: r.u64()? });
+            }
+        }
         Some(d)
     }
 
@@ -685,6 +735,7 @@ impl DayAcc {
         d.logs = self.logs.clone();
         d.fps = self.fps.clone();
         d.crashes = self.crashes.clone();
+        d.new_seen = self.new_seen.clone();
         d.evicted = self.evicted;
         d
     }
@@ -694,6 +745,8 @@ impl DayAcc {
         for p in self.progs.iter_mut() {
             p.norm = find(&p.path, p.uid).unwrap_or(NOT_IN_PROFILE);
         }
+        // A program the profile now has is never new again anyway.
+        self.new_seen.retain(|s| find(&s.path, s.uid).is_none());
     }
 
     pub fn level_name(l: u8) -> &'static str {

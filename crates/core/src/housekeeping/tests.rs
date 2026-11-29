@@ -141,7 +141,7 @@ fn leftovers_group_by_app_and_need_every_folder_confirmed() {
         f("Application Support", "com.gone.app.helper", 20 * mb, Own::Removed("x".into())),
         f("Caches", "com.small.app", 2 * mb, Own::Removed("x".into())),
         f("Caches", "com.mixed.app", 60 * mb, Own::Removed("x".into())),
-        f("Application Support", "com.mixed.app", 1 * mb, Own::Unsure("shared".into())),
+        f("Application Support", "com.mixed.app", mb, Own::Unsure("shared".into())),
         f("Caches", "com.used.app", 900 * mb, Own::InUse("y".into())),
     ];
     let s = group_leftovers(found, 50 * mb, &|_| "alice".into());
@@ -303,13 +303,13 @@ fn an_unused_app_goes_to_the_trash_only_after_a_recheck() {
     assert!(trash_app(&s, &[format!("{root}/Other")], &trash).is_err());
     // Its bundle id changed since.
     std::fs::write(format!("{a}/Contents/Info.plist"), "<plist><dict><key>CFBundleIdentifier</key><string>com.example.other</string></dict></plist>").unwrap();
-    assert!(trash_app(&s, &[apps_dir.clone()], &trash).unwrap_err().contains("bundle id"));
+    assert!(trash_app(&s, std::slice::from_ref(&apps_dir), &trash).unwrap_err().contains("bundle id"));
     std::fs::write(format!("{a}/Contents/Info.plist"), "<plist><dict><key>CFBundleIdentifier</key><string>com.example.dusty</string></dict></plist>").unwrap();
-    let to = trash_app(&s, &[apps_dir.clone()], &trash).unwrap();
+    let to = trash_app(&s, std::slice::from_ref(&apps_dir), &trash).unwrap();
     assert_eq!(to, format!("{trash}/Dusty.app"));
     assert!(!std::path::Path::new(&a).exists() && std::path::Path::new(&to).is_dir());
     // Once moved, a second approval finds it gone.
-    assert!(trash_app(&s, &[apps_dir.clone()], &trash).unwrap_err().contains("gone"));
+    assert!(trash_app(&s, std::slice::from_ref(&apps_dir), &trash).unwrap_err().contains("gone"));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -391,3 +391,21 @@ fn macho_team_of_an_unsigned_fixture_is_none() {
 }
 
 use std::time::{Duration, Instant};
+
+#[test]
+fn a_handoff_reaches_the_owning_account_and_no_other() {
+    use super::approvals::handoff_is_for;
+    let a = Approval::new("leftover|com.x|501|", "f59", 501, "alice", 502, 1, vec!["/Users/alice/Library/Containers/com.x".into()], "Celador: left over".into()).unwrap();
+    let h = a.handoff_json();
+    // What the daemon sends names the account as docs/protocol.md says.
+    assert_eq!(crate::json::get_str(&h, "account"), Some("alice"));
+    assert!(handoff_is_for(&h, 501, "alice"), "the owner's own Celador takes it");
+    assert!(!handoff_is_for(&h, 502, "bob"), "never another account's");
+    assert!(!handoff_is_for(&h, 502, "alice"), "the uid decides, not the name");
+    // A real case: the daemon sent only `owner`, and every handoff was refused.
+    let old = crate::json::parse(r#"{"finding":"f59","owner":501,"calls":[]}"#).unwrap();
+    assert!(handoff_is_for(&old, 501, "alice"));
+    // Name-only handoffs still route by name; no finding is never taken.
+    assert!(handoff_is_for(&crate::json::parse(r#"{"finding":"f1","account":"alice"}"#).unwrap(), 501, "alice"));
+    assert!(!handoff_is_for(&crate::json::parse(r#"{"account":"alice","owner":501}"#).unwrap(), 501, "alice"));
+}

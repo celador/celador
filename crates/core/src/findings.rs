@@ -161,6 +161,9 @@ pub struct Finding {
     pub path: String,
     /// Chronic (usual here but unhealthy): the level it would have had.
     pub chronic: Option<Level>,
+    /// How many times it was seen again within the quiet period after it
+    /// closed, and continued (same id, first seen kept). 0: never.
+    pub again: u32,
 }
 
 impl Finding {
@@ -199,6 +202,7 @@ impl Finding {
             ("count", json::u(self.count as u64)),
             ("path", json::s(&self.path)),
             ("chronic", self.chronic.map(|l| json::s(l.name())).unwrap_or(J::Null)),
+            ("again", json::u(self.again as u64)),
         ])
     }
     pub fn from_json(v: &J) -> Option<Finding> {
@@ -227,6 +231,7 @@ impl Finding {
             count: json::get_u64(v, "count").unwrap_or(1) as u32,
             path: json::get_str(v, "path").unwrap_or("").to_string(),
             chronic: json::get_str(v, "chronic").and_then(Level::parse),
+            again: json::get_u64(v, "again").unwrap_or(0) as u32,
         })
     }
 }
@@ -249,6 +254,25 @@ impl Event {
     }
     pub fn for_finding(t_ms: u64, level: Level, kind: &'static str, f: &Finding, msg: String) -> Event {
         Event { t_ms, level, kind, id: f.id.clone(), fp: f.fp.clone(), msg }
+    }
+}
+
+/// An open finding takes the observation's evidence.
+fn refresh(f: &mut Finding, o: Observation, count: u32, now: u64) {
+    f.title = o.title;
+    f.detail = o.detail;
+    f.pid = o.pid;
+    f.start_us = o.start_us;
+    f.uid = o.uid;
+    f.metric = o.metric;
+    f.duration_s = o.duration_s;
+    f.actions = o.actions.iter().map(|s| s.to_string()).collect();
+    f.seen_ms = now;
+    f.count = count;
+    f.path = o.path;
+    f.chronic = o.chronic;
+    if o.ttl_s > 0 {
+        f.ttl_s = o.ttl_s;
     }
 }
 
@@ -353,6 +377,11 @@ pub struct FindingStore {
     pub user_ignores: Vec<IgnoreRule>,
     /// A condition finding closes once unobserved for this long.
     pub close_grace_ms: u64,
+    /// Quiet period: a finding of `quiet_checks` that closed by itself
+    /// (cleared or expired) less than this long ago continues when it is
+    /// observed again. 0: off.
+    pub quiet_ms: u64,
+    pub quiet_checks: Vec<String>,
     pub dirty: bool,
 }
 
@@ -367,8 +396,29 @@ impl FindingStore {
             base_ignores: base_ignores.iter().filter_map(|s| IgnoreRule::parse(s)).collect(),
             user_ignores: Vec::new(),
             close_grace_ms: 20_000,
+            quiet_ms: 0,
+            quiet_checks: Vec::new(),
             dirty: false,
         }
+    }
+
+    /// The quiet period from the config (`quiet_period_s`, `quiet_checks`).
+    pub fn set_quiet(&mut self, period_s: u64, checks: &[String]) {
+        self.quiet_ms = period_s * 1000;
+        self.quiet_checks = checks.to_vec();
+    }
+
+    /// The closed finding an observation of `fp` continues, if any: the
+    /// most recent closed finding with that fingerprint, when it closed by
+    /// itself within the quiet period. One closed by the owner or an action
+    /// (force quit, ignore, this is normal, stale) never continues.
+    fn quiet_match(&self, now: u64, check: &str, fp: &str) -> Option<usize> {
+        if self.quiet_ms == 0 || !self.quiet_checks.iter().any(|c| c == check) {
+            return None;
+        }
+        let i = self.closed.iter().position(|f| f.fp == fp)?;
+        let f = &self.closed[i];
+        (matches!(f.close_reason.as_str(), "cleared" | "expired") && now.saturating_sub(f.closed_ms) < self.quiet_ms).then_some(i)
     }
 
     pub fn ignored(&self, o: &Observation, ctx: &dyn IgnoreCtx) -> bool {
@@ -422,21 +472,28 @@ impl FindingStore {
                 ev.push(Event::for_finding(now, o.level, "level", f, msg));
                 f.title = o.title.clone();
             }
-            f.title = o.title;
-            f.detail = o.detail;
-            f.pid = o.pid;
-            f.start_us = o.start_us;
-            f.uid = o.uid;
-            f.metric = o.metric;
-            f.duration_s = o.duration_s;
-            f.actions = o.actions.iter().map(|s| s.to_string()).collect();
-            f.seen_ms = now;
-            f.count = count;
-            f.path = o.path;
-            f.chronic = o.chronic;
-            if o.ttl_s > 0 {
-                f.ttl_s = o.ttl_s;
-            }
+            refresh(f, o, count, now);
+            self.dirty = true;
+            return;
+        }
+        if let Some(i) = self.quiet_match(now, o.check, &fp) {
+            let mut f = self.closed.remove(i).expect("quiet_match index");
+            let gap_s = now.saturating_sub(f.closed_ms) / 1000;
+            f.closed_ms = 0;
+            f.close_reason.clear();
+            f.again += 1;
+            f.level = o.level;
+            refresh(&mut f, o, count, now);
+            let lvl = if f.chronic.is_some() { Level::Debug } else { f.level };
+            let msg = format!(
+                "again, {} times in {} (closed {} ago): {}",
+                f.again + 1,
+                crate::util::fmt_duration(now.saturating_sub(f.opened_ms) / 1000),
+                crate::util::fmt_duration(gap_s),
+                f.title
+            );
+            ev.push(Event::for_finding(now, lvl, "open", &f, msg));
+            self.open.push(f);
             self.dirty = true;
             return;
         }
@@ -465,6 +522,7 @@ impl FindingStore {
             count,
             path: o.path,
             chronic: o.chronic,
+            again: 0,
         };
         // A chronic condition is shown once, under Chronic: its opening is
         // recorded at debug, so it doesn't re-alert each day.
@@ -705,6 +763,84 @@ mod tests {
         // Reopening gets a new id.
         s.reconcile(40_000, vec![obs("hog", "big", Level::Warning)], &["hog"], &ctx());
         assert_ne!(s.open[0].id, s.closed[0].id);
+    }
+
+    fn quiet_store() -> FindingStore {
+        let cfg = crate::config::Config::default();
+        let mut s = FindingStore::new(&cfg.ignores);
+        s.set_quiet(cfg.quiet_period_s, &cfg.quiet_checks);
+        s
+    }
+
+    #[test]
+    fn a_runaway_closing_and_reopening_within_30_minutes_keeps_one_id() {
+        // spotlightknowledged on 2026-11-20: f357-f360, one every 10-20 minutes.
+        let mut s = quiet_store();
+        let burn = |pct: f64| obs("runaway_cpu", "spotlightknowledged", Level::Warning).metric(pct);
+        let min = 60_000;
+        let mut ev = s.reconcile(0, vec![burn(97.0)], &["runaway_cpu"], &ctx());
+        let id = s.open[0].id.clone();
+        ev.extend(s.reconcile(7 * min, vec![], &["runaway_cpu"], &ctx()));
+        assert!(s.open.is_empty());
+        ev.extend(s.reconcile(17 * min, vec![burn(97.0)], &["runaway_cpu"], &ctx()));
+        ev.extend(s.reconcile(18 * min, vec![], &["runaway_cpu"], &ctx()));
+        ev.extend(s.reconcile(45 * min, vec![burn(93.0)], &["runaway_cpu"], &ctx()));
+        assert_eq!(s.open.len(), 1);
+        let f = &s.open[0];
+        assert_eq!(f.id, id, "one finding");
+        assert_eq!(f.again, 2);
+        assert_eq!(f.opened_ms, 0, "first seen kept");
+        assert_eq!(f.metric, 93.0);
+        assert!(s.closed.iter().all(|c| c.id != id), "not also in the closed list");
+        let opens: Vec<&Event> = ev.iter().filter(|e| e.kind == "open").collect();
+        assert_eq!(opens.len(), 3);
+        assert!(opens.iter().all(|e| e.id == id && e.level == Level::Warning));
+        assert_eq!(opens[2].msg, "again, 3 times in 45m (closed 27m ago): runaway_cpu spotlightknowledged");
+        // It survives a restart (state.json).
+        let mut t = quiet_store();
+        t.load_json(&json::parse(&json::to_string(&s.to_json())).unwrap());
+        assert_eq!(t.open[0].again, 2);
+        // 30 minutes after it closed, it's a new finding.
+        s.reconcile(46 * min, vec![], &["runaway_cpu"], &ctx());
+        s.reconcile(76 * min + 1, vec![burn(97.0)], &["runaway_cpu"], &ctx());
+        assert_ne!(s.open[0].id, id);
+        assert_eq!(s.open[0].again, 0);
+    }
+
+    #[test]
+    fn only_quiet_checks_closed_by_themselves_continue() {
+        let mut s = quiet_store();
+        // A check outside quiet_checks gets a new id.
+        s.reconcile(0, vec![obs("hog", "big", Level::Warning)], &["hog"], &ctx());
+        let hog = s.open[0].id.clone();
+        s.reconcile(30_000, vec![], &["hog"], &ctx());
+        s.reconcile(60_000, vec![obs("hog", "big", Level::Warning)], &["hog"], &ctx());
+        assert_ne!(s.open[0].id, hog);
+        // A finding the owner or an action closed doesn't continue.
+        for reason in ["force quit", "this is normal (v1)", "stale"] {
+            let mut s = quiet_store();
+            s.reconcile(0, vec![obs("runaway_cpu", "burn", Level::Warning)], &["runaway_cpu"], &ctx());
+            let id = s.open[0].id.clone();
+            s.close(&id, 1000, reason);
+            s.reconcile(60_000, vec![obs("runaway_cpu", "burn", Level::Warning)], &["runaway_cpu"], &ctx());
+            assert_ne!(s.open[0].id, id, "{reason}");
+        }
+        // The most recent closed one decides: cleared, then force quit, then seen.
+        let mut s = quiet_store();
+        s.reconcile(0, vec![obs("runaway_cpu", "burn", Level::Warning)], &["runaway_cpu"], &ctx());
+        s.reconcile(30_000, vec![], &["runaway_cpu"], &ctx());
+        s.reconcile(40_000, vec![obs("runaway_cpu", "burn", Level::Warning)], &["runaway_cpu"], &ctx());
+        let id = s.open[0].id.clone();
+        s.close(&id, 50_000, "force quit");
+        s.reconcile(60_000, vec![obs("runaway_cpu", "burn", Level::Warning)], &["runaway_cpu"], &ctx());
+        assert_ne!(s.open[0].id, id);
+        assert_eq!(s.open[0].again, 0);
+        // Off (no quiet period): a new id, as before.
+        let mut s = FindingStore::new(&[]);
+        s.reconcile(0, vec![obs("thermal", "thermal", Level::Warning)], &["thermal"], &ctx());
+        s.reconcile(30_000, vec![], &["thermal"], &ctx());
+        s.reconcile(40_000, vec![obs("thermal", "thermal", Level::Warning)], &["thermal"], &ctx());
+        assert_eq!(s.open[0].id, "f2");
     }
 
     #[test]

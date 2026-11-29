@@ -61,6 +61,20 @@ pub struct Approval {
     pub handed_fd: i32,
 }
 
+/// Is this handoff for the account `uid`? Decided by the owner's uid; the
+/// account name is only a fallback for a handoff that carries no uid.
+/// (Daemons before 2026-11-19 sent only `owner`, and the app checked only
+/// `account`, so every handoff was refused.)
+pub fn handoff_is_for(h: &J, uid: u32, account: &str) -> bool {
+    if json::get_str(h, "finding").unwrap_or("").is_empty() {
+        return false;
+    }
+    match json::get_u64(h, "owner") {
+        Some(o) => o == uid as u64,
+        None => !account.is_empty() && json::get_str(h, "account") == Some(account),
+    }
+}
+
 /// The exact arguments the owning account's Celador passes to `tidy`.
 pub fn tidy_args(path: &str, reason: &str) -> Vec<String> {
     ["paths", "add", path, "--mode", "once", "--reason", reason, "--source", "celador"].iter().map(|s| s.to_string()).collect()
@@ -97,6 +111,7 @@ impl Approval {
             ("finding", json::s(&self.finding)),
             ("fingerprint", json::s(&self.fp)),
             ("owner", json::u(self.owner as u64)),
+            ("account", json::s(&self.owner_name)),
             ("program", json::s("tidy")),
             ("calls", json::arr(self.paths.iter().map(|p| json::strs(&tidy_args(p, &self.reason))).collect())),
             ("paths", json::strs(&self.paths)),

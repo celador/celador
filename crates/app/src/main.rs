@@ -3,16 +3,20 @@
 //!   Celador [--login] [--dev-dir DIR | --socket PATH] [--cli PATH]
 //!   Celador --snapshot OUTDIR [--prefix NAME] [--dev-dir DIR | --state FILE]
 //!   Celador --render-icon OUT.png [--size PX]
+//!   Celador --dev-dir DIR --test-hero-quit OUT.json   (dev test: no status item)
 //!
 //! `--login` is how the LaunchAgent starts it: if Celador is off (the off
 //! flag in the data folder), it exits 0 without touching the socket, so it
 //! doesn't wake the daemon. Opened by the user (no `--login`), it sends `start`.
-//! `--snapshot` renders the icon and the menu offscreen to PNGs and exits
-//! (no status item, no window, no focus).
+//! `--snapshot` renders the icon, the menu, the panel and the panel's two
+//! header menus offscreen to PNGs and exits (no status item, nothing on
+//! screen, no focus). With `--state FIXTURE` it renders a fixture
+//! (crates/app/fixtures/panel-*.json) instead of the daemon's state.
 mod app;
 mod client;
 mod ffi;
 mod model;
+mod panel_ui;
 mod ping;
 mod render;
 mod ui;
@@ -38,6 +42,10 @@ pub struct Opts {
     pub size: f64,
     pub test_ws_stub: Option<String>,
     pub test_status: Option<String>,
+    pub test_hero_quit: Option<String>,
+    /// Dev only: open and close the panel and the menu offscreen this many
+    /// times (the memory budget measurement; nothing is shown).
+    pub test_cycle: u32,
 }
 
 impl Opts {
@@ -74,6 +82,8 @@ fn parse() -> Opts {
             "--size" => o.size = need(&mut it, "--size").parse().unwrap_or_else(|_| die("--size: a number")),
             "--test-ws-stub" => o.test_ws_stub = Some(need(&mut it, "--test-ws-stub")),
             "--test-status" => o.test_status = Some(need(&mut it, "--test-status")),
+            "--test-hero-quit" => o.test_hero_quit = Some(need(&mut it, "--test-hero-quit")),
+            "--test-cycle" => o.test_cycle = need(&mut it, "--test-cycle").parse().unwrap_or_else(|_| die("--test-cycle: a number")),
             "--version" => {
                 println!("Celador.app {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0)
@@ -83,16 +93,28 @@ fn parse() -> Opts {
             x => die(&format!("unknown argument {x}")),
         }
     }
-    if (o.test_ws_stub.is_some() || o.test_status.is_some()) && o.dev_dir.is_none() {
-        die("--test-ws-stub and --test-status are for dev mode (--dev-dir) only");
+    if (o.test_ws_stub.is_some() || o.test_status.is_some() || o.test_hero_quit.is_some() || o.test_cycle > 0) && o.dev_dir.is_none() {
+        die("--test-ws-stub, --test-status, --test-hero-quit and --test-cycle are for dev mode (--dev-dir) only");
     }
     // The CLI that runs Ask/Fix/Review with Claude: --cli, else a `celador`
     // next to this binary (target/release in dev), else the installed one.
     o.cli = cli.unwrap_or_else(|| {
-        let sib = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("celador"))).filter(|p| p.is_file());
+        let exe = std::env::current_exe().ok();
+        let sib = exe.as_ref().and_then(|e| sibling_cli(e));
         sib.map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| INSTALLED_CLI.into())
     });
     o
+}
+
+/// A `celador` CLI next to this binary (target/release in dev), unless that
+/// is this binary itself: on a case-insensitive volume the bundle's
+/// `Contents/MacOS/Celador` answers to `celador` too, and the app would run
+/// itself ("unknown argument ask").
+fn sibling_cli(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let sib = exe.parent()?.join("celador");
+    let (a, b) = (std::fs::metadata(&sib).ok()?, std::fs::metadata(exe).ok()?);
+    (a.is_file() && (a.dev(), a.ino()) != (b.dev(), b.ino())).then_some(sib)
 }
 
 fn lock_path(o: &Opts) -> String {
@@ -146,18 +168,28 @@ fn snapshot(mtm: MainThreadMarker, o: Opts) {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| die(&format!("{out}: {e}")));
     let mut a = app::App::new(mtm, o.clone(), false);
     if let Some(f) = &o.state_file {
+        // A fixture: {"state", "top", "now_ms", "claude"} (crates/app/fixtures),
+        // or a bare state object.
         let t = std::fs::read_to_string(f).unwrap_or_else(|e| die(&format!("{f}: {e}")));
         let v = json::parse(&t).unwrap_or_else(|e| die(&format!("{f}: {e}")));
         let st = json::get(&v, "state").cloned().unwrap_or_else(|| v.clone());
         a.set_state_for_snapshot(st);
-        a.set_claude(model::Claude::Available);
+        a.set_top_for_snapshot(json::get(&v, "top").cloned());
+        a.now_override = json::get_u64(&v, "now_ms");
+        a.set_claude(match json::get_str(&v, "claude") {
+            Some(c) if c.starts_with("unavailable: ") => model::Claude::Unavailable(c["unavailable: ".len()..].to_string()),
+            _ => model::Claude::Available,
+        });
     } else {
         let st = call(&o.sock, "status", vec![]).unwrap_or_else(|e| die(&e));
         a.set_state_for_snapshot(st);
         // Chronic and the inventory, as the menu fetches them when it opens.
         let chronic = call(&o.sock, "chronic", vec![]).ok();
-        let inv = call(&o.sock, "inventory", vec![]).ok();
+        let inv = call(&o.sock, "inventory", vec![("per_tier", json::u(model::INVENTORY_ROWS as u64))]).ok();
         a.set_extra(chronic, inv);
+        // The last hour and the live groups, as the panel fetches them when
+        // it opens.
+        a.set_top_for_snapshot(call(&o.sock, "top", vec![("since_s", json::u(3600))]).ok());
         let mut c = std::process::Command::new(&o.cli);
         if let Some(d) = &o.dev_dir {
             c.arg("--dev-dir").arg(d);
@@ -178,6 +210,21 @@ fn snapshot(mtm: MainThreadMarker, o: Opts) {
     write(&format!("{out}/{p}icon-{icon}.png"), &render::icon_png(&icon));
     write(&format!("{out}/{p}menu.png"), &render::menu_png(a.menu(), false, 2.0));
     write(&format!("{out}/{p}menu-full.png"), &render::menu_png(a.menu(), true, 1.0));
+    // The panel, as it opens (light appearance), and the two menus behind
+    // its header.
+    let model = a.panel_model();
+    let view = a.panel_view(&model);
+    write(&format!("{out}/{p}panel.png"), &render::view_png(mtm, &view, 2.0));
+    // The hero's first button's confirmation (Force quit …), when it has one.
+    if let Some(model::panel::Press::Menu(rows)) = model.buttons.first().and_then(|b| b.press.as_ref()) {
+        let m = a.menu_of(rows);
+        write(&format!("{out}/{p}panel-confirm.png"), &render::menu_png(&m, false, 2.0));
+    }
+    let (readings, settings) = a.header_menus();
+    let m = a.menu_of(&readings);
+    write(&format!("{out}/{p}panel-readings.png"), &render::menu_png(&m, false, 2.0));
+    let m = a.menu_of(&settings);
+    write(&format!("{out}/{p}panel-settings.png"), &render::menu_png(&m, true, 2.0));
 }
 
 fn main() {
@@ -210,9 +257,33 @@ fn main() {
     // An accessory: no Dock icon and never the active app (LSUIElement in the
     // bundle says the same). Nothing here ever calls activate.
     ns.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let mut a = app::App::new(mtm, o, true);
+    // The hero force-quit test runs headless: no status item on screen.
+    let status = o.test_hero_quit.is_none();
+    let mut a = app::App::new(mtm, o, status);
     a.rebuild(true);
     app::App::install(a);
     app::with(|a| a.start());
     ns.run();
+}
+
+#[cfg(test)]
+mod cli_tests {
+    #[test]
+    fn the_app_never_takes_itself_for_the_cli() {
+        let d = std::env::temp_dir().join(format!("celador-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let app = d.join("Celador");
+        std::fs::write(&app, b"app").unwrap();
+        let sib = super::sibling_cli(&app);
+        // Case-insensitive (the default on macOS): "celador" is the app itself.
+        // Case-sensitive: there is no "celador" at all. Neither is a CLI.
+        assert!(sib.is_none(), "{sib:?}");
+        // A separate file named celador next to it is.
+        let dev = d.join("sub");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("celador-app"), b"app").unwrap();
+        std::fs::write(dev.join("celador"), b"cli").unwrap();
+        assert_eq!(super::sibling_cli(&dev.join("celador-app")), Some(dev.join("celador")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

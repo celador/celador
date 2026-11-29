@@ -70,8 +70,9 @@ fn value(p: &Proc, m: usize) -> Option<f64> {
     }
 }
 
-pub fn eval(now: u64, table: &mut [Proc], day: &DayAcc, prof: &Profile, cfg: &Config, not_normal: &[NotNormal], self_pid: i32) -> Vec<Observation> {
+pub fn eval(now: u64, table: &mut [Proc], day: &mut DayAcc, prof: &Profile, cfg: &Config, not_normal: &[NotNormal], self_pid: i32) -> Vec<Observation> {
     let mut out = Vec::new();
+    let mut reported: Vec<(std::sync::Arc<str>, u32, i32, u64)> = Vec::new();
     let have_days = !prof.days.is_empty();
     for p in table.iter_mut() {
         if p.restricted || p.pid == self_pid {
@@ -102,7 +103,7 @@ pub fn eval(now: u64, table: &mut [Proc], day: &DayAcc, prof: &Profile, cfg: &Co
                         NAMES[m],
                         p,
                         Level::Warning,
-                        format!("{} {what} {} {} for {}, far past its own normal (high end {})", p.name, fmt_metric(m, v as f32), METRIC_NAMES[m], fmt_duration(d), fmt_metric(m, p95)),
+                        format!("{} {what} {} {} for {}, far past its own normal (high end {})", crate::util::program_name(&p.name, &p.path), fmt_metric(m, v as f32), METRIC_NAMES[m], fmt_duration(d), fmt_metric(m, p95)),
                     )
                     .metric(v)
                     .lasting(d);
@@ -124,13 +125,22 @@ pub fn eval(now: u64, table: &mut [Proc], day: &DayAcc, prof: &Profile, cfg: &Co
             p.st.detail_hot = false;
         }
         // Never seen before (once there is at least one complete day).
-        // Apple's own daemons arrive with OS updates: not news.
+        // Apple's own daemons arrive with OS updates: not news. Once a
+        // (program, user) is reported, only that process stays reported (for
+        // its life, across a daemon restart); any other process of it is not
+        // new any more.
         if have_days && norm.is_none() && !crate::classify::is_system_path(&p.path) {
             let age = p.age_s(now);
             if age >= cfg.new_program_age_s {
                 let cpu = p.cpu_hour(now);
                 let mb = p.footprint as f64 / 1_048_576.0;
-                if cpu >= cfg.new_program_cpu_pct || mb >= cfg.new_program_mb as f64 {
+                let seen = day.new_seen(&p.path, p.uid);
+                let this_one = p.st.new_reported || seen.is_some_and(|s| s.pid == p.pid && s.start_us == p.start_us);
+                if this_one || (seen.is_none() && (cpu >= cfg.new_program_cpu_pct || mb >= cfg.new_program_mb as f64)) {
+                    p.st.new_reported = true;
+                    if seen.is_none() {
+                        reported.push((p.path.clone(), p.uid, p.pid, p.start_us));
+                    }
                     let name = crate::util::program_name(&p.name, &p.path).to_string();
                     let mut o = crate::checks::process::proc_obs(
                         "new_program",
@@ -154,7 +164,7 @@ pub fn eval(now: u64, table: &mut [Proc], day: &DayAcc, prof: &Profile, cfg: &Co
                             "not_normal",
                             p,
                             Level::Warning,
-                            format!("{} {} at {}: You marked this as not normal ({})", p.name, METRIC_NAMES[m], fmt_metric(m, v as f32), nn.id),
+                            format!("{} {} at {}: You marked this as not normal ({})", crate::util::program_name(&p.name, &p.path), METRIC_NAMES[m], fmt_metric(m, v as f32), nn.id),
                         )
                         .label(METRIC_NAMES[m])
                         .metric(v),
@@ -162,6 +172,9 @@ pub fn eval(now: u64, table: &mut [Proc], day: &DayAcc, prof: &Profile, cfg: &Co
                 }
             }
         }
+    }
+    for (path, uid, pid, start_us) in reported {
+        day.mark_new_seen(&path, uid, pid, start_us);
     }
     out
 }
@@ -275,6 +288,69 @@ mod tests {
             last = run(&prof, &mut day, &mut t, T0 + k * 15_000);
         }
         assert!(last.iter().all(|o| !o.check.starts_with("unusual")), "{last:?}");
+    }
+
+    #[test]
+    fn a_new_program_stays_reported_while_its_memory_swings_around_the_bar() {
+        // A real case: an Electron helper (~250-300 MB, ~1% CPU) was reported
+        // as "never seen here before" 10 times in one day, each closing ~20 s
+        // after its memory dipped under 250 MB.
+        let prof = profile(2);
+        let mut day = DayAcc::new(20261105, T0, 512, 0);
+        let mut t = vec![proc(16, "/Applications/Swingy.app/Contents/MacOS/Swingy Helper", 1.0, 290)];
+        let new = |o: &[Observation]| o.iter().filter(|x| x.check == "new_program").count();
+        assert_eq!(new(&run(&prof, &mut day, &mut t, T0)), 1);
+        for (k, mb) in [240u64, 200, 310, 230].iter().enumerate() {
+            t[0].footprint = mb << 20;
+            assert_eq!(new(&run(&prof, &mut day, &mut t, T0 + (k as u64 + 1) * 15_000)), 1, "still reported at {mb} MB");
+        }
+        // A new process of the same program starts unreported.
+        let mut t = vec![proc(17, "/Applications/Swingy.app/Contents/MacOS/Swingy Helper", 1.0, 200)];
+        assert_eq!(new(&run(&prof, &mut day, &mut t, T0 + 90_000)), 0);
+    }
+
+    #[test]
+    fn a_program_seen_gone_and_back_within_an_hour_opens_new_program_once() {
+        // Verify 2026-11-19: new_program|ghostty|502 opened six times in
+        // 20 min, each "never seen here before".
+        use crate::findings::{FindingStore, NoCtx};
+        let prof = profile(2);
+        let mut day = DayAcc::new(20261105, T0, 512, 0);
+        let mut store = FindingStore::new(&[]);
+        let path = "/Applications/Ghostty.app/Contents/MacOS/ghostty";
+        let ghostty = |pid: i32, mb: u64, uid: u32| {
+            let mut p = proc(pid, path, 1.0, mb);
+            p.uid = uid;
+            p
+        };
+        let opens = |store: &mut FindingStore, obs: Vec<Observation>, now: u64| store.reconcile(now, obs, CHECKS, &NoCtx).iter().filter(|e| e.kind == "open").count();
+        let mut n = 0;
+        let mut now = T0;
+        // Seen at 400 MB, then it quits, then a new process every few minutes.
+        for (k, pid) in [30, 31, 32, 33, 34, 35].iter().enumerate() {
+            let mut t = vec![ghostty(*pid, 400, 502)];
+            for _ in 0..4 {
+                now += 15_000;
+                n += opens(&mut store, run(&prof, &mut day, &mut t, now), now);
+            }
+            for _ in 0..12 {
+                now += 15_000;
+                n += opens(&mut store, run(&prof, &mut day, &mut Vec::new(), now), now);
+            }
+            assert!(now - T0 < 3_600_000, "round {k} within the hour");
+        }
+        assert_eq!(n, 1, "one new_program for ghostty of 502 in an hour");
+        // Another user's copy is its own program.
+        let mut t = vec![ghostty(40, 400, 501)];
+        assert_eq!(opens(&mut store, run(&prof, &mut day, &mut t, now + 15_000), now + 15_000), 1);
+        // Today's record keeps it across a daemon restart: the reported
+        // process is still reported, another process is still not new.
+        let mut back = DayAcc::decode(&day.encode(), 512, 1).expect("decodes");
+        assert_eq!(back.new_seen, day.new_seen);
+        let mut t = vec![ghostty(40, 400, 501), ghostty(41, 400, 502)];
+        let o = run(&prof, &mut back, &mut t, now + 30_000);
+        let pids: Vec<i32> = o.iter().filter(|x| x.check == "new_program").map(|x| x.pid).collect();
+        assert_eq!(pids, vec![40]);
     }
 
     #[test]

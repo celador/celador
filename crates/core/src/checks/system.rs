@@ -57,6 +57,15 @@ pub struct SystemChecks {
     load_since: u64,
     /// Low Power Mode on battery with load above the core count, since.
     lpm_since: u64,
+    /// The level free disk is reported at (hysteresis: it clears only
+    /// `disk_clear_points` above the level that opened it).
+    disk_level: Option<Level>,
+    /// Thermal pressure serious or worse, since (0: below serious).
+    thermal_since: u64,
+    /// Thermal pressure below serious while reported, since.
+    thermal_below: u64,
+    /// The thermal finding being reported: its level and pressure name.
+    thermal_on: Option<(Level, &'static str)>,
     /// swap used, one point a minute, 32 minutes
     pub swap: Hist<33>,
     /// cumulative swap-outs, one point every 20 s, 6 minutes
@@ -89,6 +98,7 @@ impl SystemChecks {
     pub fn reset_timers(&mut self) {
         self.warn_since = 0;
         self.load_since = 0;
+        self.thermal_since = 0;
         self.swap.clear();
         self.swapouts.clear();
     }
@@ -192,11 +202,23 @@ impl SystemChecks {
         match disk {
             None => ev.unknown.push(("disk", "statfs on the boot volume failed".into())),
             Some(df) => {
-                let title = || format!("Free disk {:.1}% ({} left)", df, s.disk_free.map(fmt_bytes).unwrap_or_default());
-                if df < cfg.disk_error_pct {
-                    ev.obs.push(Observation::new("disk", "disk", Level::Error, title()).metric(df));
-                } else if df < cfg.disk_warn_pct {
-                    ev.obs.push(Observation::new("disk", "disk", Level::Warning, title()).metric(df));
+                // Hysteresis: a level opens below its threshold and holds
+                // until free disk is `disk_clear_points` above it.
+                let (prev, clear) = (self.disk_level, cfg.disk_clear_points);
+                self.disk_level = if df < cfg.disk_error_pct || prev == Some(Level::Error) && df < cfg.disk_error_pct + clear {
+                    Some(Level::Error)
+                } else if df < cfg.disk_warn_pct || prev.is_some() && df < cfg.disk_warn_pct + clear {
+                    Some(Level::Warning)
+                } else {
+                    None
+                };
+                if let Some(level) = self.disk_level {
+                    let at = if level == Level::Error { cfg.disk_error_pct } else { cfg.disk_warn_pct };
+                    ev.obs.push(
+                        Observation::new("disk", "disk", level, format!("Free disk {:.1}% ({} left)", df, s.disk_free.map(fmt_bytes).unwrap_or_default()))
+                            .metric(df)
+                            .detail(format!("opens below {at:.0}% free, clears above {:.0}%", at + clear)),
+                    );
                 }
             }
         }
@@ -240,13 +262,56 @@ impl SystemChecks {
             }
         }
 
-        // Thermal pressure (notify key; 2 heavy = serious, 3+ = critical)
+        // Thermal pressure (notify key; 2 heavy = serious, 3+ = critical).
+        // It opens once serious or critical has lasted `thermal_open_s`, and
+        // holds until it has been below serious for `thermal_close_s`: the
+        // level moves with the load, and opening on each blip was noise.
         match s.thermal {
-            None => ev.unknown.push(("thermal", "com.apple.system.thermalpressurelevel could not be read".into())),
-            Some(t) if t >= 3 => ev.obs.push(Observation::new("thermal", "thermal", Level::Error, format!("Thermal pressure {}", s.thermal_name()))),
-            Some(2) => ev.obs.push(Observation::new("thermal", "thermal", Level::Warning, "Thermal pressure serious".into())),
-            Some(1) => notes.push("thermal pressure moderate".into()),
-            Some(_) => {}
+            None => {
+                (self.thermal_since, self.thermal_below, self.thermal_on) = (0, 0, None);
+                ev.unknown.push(("thermal", "com.apple.system.thermalpressurelevel could not be read".into()));
+            }
+            Some(t) if t >= 2 => {
+                self.thermal_below = 0;
+                if self.thermal_since == 0 {
+                    self.thermal_since = now.max(1);
+                }
+                let d = now.saturating_sub(self.thermal_since) / 1000;
+                let now_at = if t >= 3 { (Level::Error, "critical") } else { (Level::Warning, "serious") };
+                if self.thermal_on.is_some() || d >= cfg.thermal_open_s {
+                    self.thermal_on = Some(now_at);
+                } else {
+                    notes.push(format!("thermal pressure {} for {}", now_at.1, fmt_duration(d)));
+                }
+            }
+            Some(t) => {
+                self.thermal_since = 0;
+                if t == 1 {
+                    notes.push("thermal pressure moderate".into());
+                }
+                if self.thermal_on.is_some() {
+                    if self.thermal_below == 0 {
+                        self.thermal_below = now.max(1);
+                    }
+                    if now.saturating_sub(self.thermal_below) / 1000 >= cfg.thermal_close_s {
+                        self.thermal_on = None;
+                    }
+                }
+            }
+        }
+        if let Some((level, name)) = self.thermal_on {
+            let mut o = Observation::new("thermal", "thermal", level, format!("Thermal pressure {name}"));
+            if self.thermal_below != 0 {
+                // Below serious now: held as a warning until it has stayed down.
+                o.level = Level::Warning;
+                o.detail = format!(
+                    "now {} for {}; clears after {} below serious",
+                    s.thermal_name(),
+                    fmt_duration(now.saturating_sub(self.thermal_below) / 1000),
+                    fmt_duration(cfg.thermal_close_s)
+                );
+            }
+            ev.obs.push(o);
         }
         ev
     }
@@ -434,9 +499,97 @@ mod tests {
         s.disk_free = Some(90 * GB);
         assert_eq!(levels(&c.eval(&s, &cfg, &mut n), "disk"), vec![Level::Error]);
         s.disk_free = Some(500 * GB);
+        assert!(levels(&c.eval(&s, &cfg, &mut n), "disk").is_empty());
         s.thermal = Some(2);
+        assert!(levels(&c.eval(&s, &cfg, &mut n), "thermal").is_empty(), "serious needs 2 minutes");
+        s.t_ms = T + 120_000;
         assert_eq!(levels(&c.eval(&s, &cfg, &mut n), "thermal"), vec![Level::Warning]);
         s.thermal = Some(3);
         assert_eq!(levels(&c.eval(&s, &cfg, &mut n), "thermal"), vec![Level::Error]);
+    }
+
+    /// Free disk on 2026-11-20 hovered at the 15.0% warning level and opened
+    /// three findings in 30 minutes (14.9%, 15.0%, 15.0%).
+    #[test]
+    fn disk_hovering_at_the_warning_level_opens_once_and_closes_once() {
+        let cfg = Config::default();
+        let mut c = SystemChecks::default();
+        let mut store = crate::findings::FindingStore::new(&[]);
+        let mut events = vec![];
+        let pcts = [15.1, 14.9, 15.0, 15.1, 14.95, 16.9, 15.2, 16.9, 17.1, 17.1, 17.5];
+        for (k, pct) in pcts.iter().enumerate() {
+            let t = T + k as u64 * 60_000;
+            let s = SysSample { disk_free: Some((pct * 10.0 * GB as f64) as u64), ..quiet(t) };
+            let e = c.eval(&s, &cfg, &mut vec![]);
+            events.extend(store.reconcile(t, e.obs, CHECKS, &crate::findings::NoCtx));
+        }
+        let kinds: Vec<&str> = events.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, vec!["open", "close"], "{events:?}");
+        assert!(events[0].msg.starts_with("Free disk 14.9%"));
+        // It closed on the first sample above 17% (the 17.1% one), past the grace.
+        assert_eq!(events[1].t_ms, T + 8 * 60_000);
+        // The error level holds the same way: 9.9% opens it, 10.4% keeps it,
+        // 12.1% lowers it to the warning.
+        let mut c = SystemChecks::default();
+        let lv = |c: &mut SystemChecks, pct: f64| levels(&c.eval(&SysSample { disk_free: Some((pct * 10.0 * GB as f64) as u64), ..quiet(T) }, &cfg, &mut vec![]), "disk");
+        assert_eq!(lv(&mut c, 9.9), vec![Level::Error]);
+        assert_eq!(lv(&mut c, 10.4), vec![Level::Error]);
+        assert_eq!(lv(&mut c, 12.1), vec![Level::Warning]);
+        assert_eq!(lv(&mut c, 16.0), vec![Level::Warning]);
+        assert!(lv(&mut c, 17.1).is_empty());
+        // The margin is the config's.
+        let mut cfg0 = Config::default();
+        cfg0.disk_clear_points = 0.0;
+        let mut c = SystemChecks::default();
+        c.eval(&SysSample { disk_free: Some(149 * GB), ..quiet(T) }, &cfg0, &mut vec![]);
+        assert!(levels(&c.eval(&SysSample { disk_free: Some(151 * GB), ..quiet(T) }, &cfg0, &mut vec![]), "disk").is_empty());
+    }
+
+    #[test]
+    fn a_thermal_blip_under_two_minutes_opens_nothing() {
+        let cfg = Config::default();
+        let mut c = SystemChecks::default();
+        let th = |t: u64, level: u8| SysSample { thermal: Some(level), ..quiet(t) };
+        // Serious for 115 s, then nominal, a few times over: nothing.
+        for round in 0..4u64 {
+            let t0 = T + round * 600_000;
+            for k in 0..=23u64 {
+                assert!(levels(&c.eval(&th(t0 + k * 5000, 2), &cfg, &mut vec![]), "thermal").is_empty(), "round {round} at {} s", k * 5);
+            }
+            assert!(levels(&c.eval(&th(t0 + 120_000, 0), &cfg, &mut vec![]), "thermal").is_empty());
+        }
+        // Critical for under 2 minutes is a blip too.
+        assert!(levels(&c.eval(&th(T + 3_000_000, 3), &cfg, &mut vec![]), "thermal").is_empty());
+        assert!(levels(&c.eval(&th(T + 3_100_000, 3), &cfg, &mut vec![]), "thermal").is_empty());
+        assert!(levels(&c.eval(&th(T + 3_110_000, 1), &cfg, &mut vec![]), "thermal").is_empty());
+    }
+
+    #[test]
+    fn thermal_opens_after_two_minutes_and_closes_after_five_below() {
+        let cfg = Config::default();
+        let mut c = SystemChecks::default();
+        let mut store = crate::findings::FindingStore::new(&[]);
+        let mut events = vec![];
+        // 2026-11-20 shape: serious with short dips to moderate, for 40 minutes.
+        for k in 0..470u64 {
+            let t = T + k * 5000;
+            let level = if k % 60 < 50 { 2 } else { 1 };
+            let e = c.eval(&SysSample { thermal: Some(level), ..quiet(t) }, &cfg, &mut vec![]);
+            if k == 23 {
+                assert!(levels(&e, "thermal").is_empty(), "not before 2 minutes");
+            }
+            if k == 24 {
+                assert_eq!(levels(&e, "thermal"), vec![Level::Warning]);
+            }
+            events.extend(store.reconcile(t, e.obs, CHECKS, &crate::findings::NoCtx));
+        }
+        assert_eq!(events.iter().map(|e| e.kind).collect::<Vec<_>>(), vec!["open"], "dips under 5 minutes keep it open");
+        // Below serious: held for 5 minutes, then it clears.
+        let t1 = T + 470 * 5000;
+        let e = c.eval(&SysSample { thermal: Some(0), ..quiet(t1) }, &cfg, &mut vec![]);
+        let o = e.obs.iter().find(|o| o.check == "thermal").expect("held");
+        assert!(o.detail.contains("clears after 5m"), "{}", o.detail);
+        assert_eq!(levels(&c.eval(&SysSample { thermal: Some(0), ..quiet(t1 + 299_000) }, &cfg, &mut vec![]), "thermal"), vec![Level::Warning]);
+        assert!(levels(&c.eval(&SysSample { thermal: Some(0), ..quiet(t1 + 300_000) }, &cfg, &mut vec![]), "thermal").is_empty());
     }
 }

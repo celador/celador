@@ -15,6 +15,7 @@ extern "C" {
     fn dispatch_async_f(queue: *const DispatchQueue, context: *mut c_void, work: extern "C" fn(*mut c_void));
     fn flock(fd: i32, op: i32) -> i32;
     fn getuid() -> u32;
+    fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -106,13 +107,20 @@ pub fn own_window_ids() -> Vec<u32> {
 /// for its reply (SkyLight's window description request). True when it
 /// answered. `window` is AppKit's number when it is a valid CGWindowID.
 pub fn windowserver_query(window: i64) -> bool {
+    // This runs on the query thread, which has no autorelease pool of its
+    // own: anything CoreGraphics autoreleases is freed here, not leaked once
+    // per ping (every 10 s, all day).
+    objc2::rc::autoreleasepool(|_| windowserver_query_inner(window))
+}
+
+fn windowserver_query_inner(window: i64) -> bool {
     let mut id = u32::try_from(window).ok().filter(|&w| w > 0).unwrap_or_else(|| OWN_WINDOW.load(Ordering::Relaxed));
     // Look for the app's own window in the window list at the first query
     // and then every 60th (10 minutes): on macOS 26+ a status item's window
     // isn't in the app's window list (AppKit reports 0x100000000), and then
     // the query names no window (id 0). WindowServer answers it all the same:
     // one small read-only request (live test 15's sample).
-    if id == 0 && QUERIES.fetch_add(1, Ordering::Relaxed) % 60 == 0 {
+    if id == 0 && QUERIES.fetch_add(1, Ordering::Relaxed).is_multiple_of(60) {
         id = own_window_ids().first().copied().unwrap_or(0);
         OWN_WINDOW.store(id, Ordering::Relaxed);
     }
@@ -138,6 +146,15 @@ pub fn lock_file(path: &str) -> bool {
     let fd = f.into_raw_fd(); // kept open (and locked) until exit
     // SAFETY: flock on a file descriptor we own; LOCK_EX | LOCK_NB.
     unsafe { flock(fd, 2 | 4) == 0 }
+}
+
+/// Ask malloc to give freed memory back to the system (after the panel or
+/// the menu closed). Returns the bytes released; on macOS 27 this is 0 (its
+/// allocator hands freed pages to the kernel to reclaim by itself), on older
+/// systems it trims the freed pages from the footprint.
+pub fn release_free_memory() -> usize {
+    // SAFETY: a NULL zone means every zone; a goal of 0 releases all it can.
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) }
 }
 
 pub fn uid() -> u32 {

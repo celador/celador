@@ -68,7 +68,7 @@ with `sudo /usr/local/libexec/celadord set-config KEY VALUE`).
 | `status` | | the state object (below) |
 | `findings` | `level` (debug/info/warning/error, default info), `closed` (bool) | array of findings |
 | `events` | `since_s` (86400), `level` (info), `limit` (500) | array of events |
-| `top` | `since_s` (1800) | `samples`, `by_cpu`, `by_mem` (from ring.bin) |
+| `top` | `since_s` (1800) | `samples`, `by_cpu`, `by_mem` (from ring.bin); `series` and `groups` (below), for the menu bar panel |
 | `record` | `since_s` (1800), `format`: `"md"` or `"json"` | `{"markdown"}` or the samples |
 | `postmortem` | `last` (bool, default true) | `{"path","markdown"}` or `{"files"}` |
 | `checkup` | | `areas` [{`area`, `items` [{`status`: ok/unknown/warning/error, `text`}]}], `suggestions`, `housekeeping` (below), `errors`, `warnings`. Starts a fresh tier pass and housekeeping pass and answers when the pass is done (at most 45 s; then with the last pass and a `note`). |
@@ -88,7 +88,7 @@ with `sudo /usr/local/libexec/celadord set-config KEY VALUE`).
 | `save_verdict` | `verdict` (object, below) | `verdict` (id), `summary`. The daemon validates the shape and is the only writer of `catalog.local.json`. |
 | `revoke_verdict` | `verdict` (id) | `result` |
 | `verdicts` | `stale` (bool) | array of verdicts, each with `summary` and `holds` |
-| `inventory` | `tier` (typical, probably_okay, iffy, wtf; default all) | the inventory (below). Answered after a fresh tier pass (it rescans the launchd folders first), so it can take a second. |
+| `inventory` | `tier` (typical, probably_okay, iffy, wtf; default all), `per_tier` (at most this many rows of each tier; default all) | the inventory (below). Answered after a fresh tier pass (it rescans the launchd folders first), so it can take a second. |
 | `profile` | `format`: `"md"` or `"json"`, `program` (substring of the path, or the name) | `{"markdown"}` or the profile report (below) |
 | `chronic` | | `chronic` (the Chronic list), `open` (open findings shown as chronic), `not_chronic` (fingerprints the owner marked not normal) |
 | `recheck` | `finding` | `result`; the checks run at once and the finding closes when its check passes |
@@ -99,7 +99,10 @@ with `sudo /usr/local/libexec/celadord set-config KEY VALUE`).
 
 Dev mode only (`celadord run --dev`): `dev_register` (`pids`: test processes the
 emergency response may act on) and `dev_inject` (`signal`: memory, cpu, screen,
-starved, reports or all; `on`: bool).
+starved, reports, pressure or all; `on`: bool). `pressure` makes the memory
+pressure read as critical, so the memory_pressure check opens its error (with
+its top groups) and the memory signal sees it too; `memory` is the emergency
+signal alone.
 
 ### `act` actions
 
@@ -229,6 +232,47 @@ background sessions are pinged and recorded but don't count; no app in the
 console session makes the screen signal unavailable. `main_late_ms` over 2 s
 with pongs arriving marks Celador degraded, not the screen signal.
 
+### The panel's data (`top`)
+
+The menu bar panel asks for `top` with `since_s: 3600` when it opens (and at
+most every 15 s while it stays open, never on a timer while closed):
+
+```json
+{"samples":240,"by_cpu":[...],"by_mem":[...],
+ "series":{"ncpu":18,
+   "sys":[{"t":1794950000000,"load":5.2,"mem_used_mb":41000,"mem_total_mb":65536,"swap_used_mb":576,"disk_free_mb":216000,"disk_free_pct":27.6}],
+   "cpu":[{"t":1794950000000,"pct":12.4}]},
+ "groups":{"cpu":[{"name":"Xcode","uid":501,"account":"alice","n":1,"cpu":912.0,"mem":4294967296,"path":"/Applications/Xcode.app/Contents/MacOS/Xcode",
+                   "procs":[{"pid":1200,"start_us":1794940000000000,"name":"Xcode","uid":501,"cpu":912.0,"mem":4294967296}],"procs_n":1}],
+           "memory":[...],"processes":939,"not_readable":0}}
+```
+
+- `series.sys`: the record's system samples over `since_s`, evenly
+  downsampled to at most 120 points; any value not read is null.
+- `series.cpu`: per process record, the recorded processes' CPU summed, as a
+  percent of all cores (`ncpu`; null when no system record says how many).
+  The record keeps the top 15 processes by CPU, memory and disk I/O, so this
+  is close to the machine's total when it is busy and a little under it when
+  the load is spread thin.
+- `groups`: the live contributor groups (SPEC "Contributor groups") of every
+  account and root, merged by name and account as in the findings' "top:"
+  lists: the top 16 by CPU (`cpu`: percent of one core, summed over the last
+  60 s) and by memory (`mem`: summed footprint, bytes). `path` is the first
+  group owner's program; the panel shows the app's icon when it is inside a
+  bundle. `not_readable` counts processes whose usage the kernel refused
+  (another user's, when the daemon isn't root).
+- Each group's `procs`: the processes of it that `force_quit` would accept,
+  biggest first by that list's resource (`cpu` list: CPU; `memory` list:
+  footprint), at most 8, each `{"pid","start_us","name","uid","cpu","mem"}`
+  (`cpu`/`mem` null when not readable); `procs_n` is how many there are in
+  all. Members on the never-kill or protect list are left out (a group with
+  none, such as WindowServer or kernel_task, has an empty list), as are
+  processes of accounts Celador doesn't watch other than root; in dev mode
+  only processes the test harness registered. The panel's hero offers "Force
+  quit <group>…" for a machine-level finding from this list, one
+  `force_quit {pid, start_us}` per confirm row; there is no group command
+  for it (`force_quit_group` is only for groups Celador suspended).
+
 ### The inventory (`inventory`)
 
 ```json
@@ -260,6 +304,9 @@ with pongs arriving marks Celador degraded, not the screen signal.
 - `finding` is the open tier finding's id (WTF: warning, iffy: info), or absent.
 - When the reply would exceed the client buffer, the typical rows are left out
   and a note says so; `celador inventory` then asks for `tier: typical` on its own.
+- `per_tier: N` keeps the N biggest rows of each tier (the menu bar app asks
+  for 25, what its menu shows: the whole list is ~0.5 MB of JSON on a real
+  Mac). `row_counts` has each tier's rows before the cut; `counts` its items.
 - `mem` is the footprint in bytes (null when not readable); `listens` is
   `addr:port` list or absent. A process whose listeners couldn't be read
   makes its row's `listens` "not readable", whoever owns it. The notes count
@@ -303,7 +350,7 @@ globs); it closes when the item goes away or its tier drops below iffy.
   "health": "ok|info|warning|error",
   "paused": false, "paused_until_ms": null,
   "status_line": "load 5.2 · memory normal · swap 576 KB steady · disk 28% free",
-  "system": {"t_ms":0,"load":[5.2,4.5,4.3],"ncpu":18,"pressure":"normal","thermal":"nominal","swap_used":589824,"swap_trend":"steady","disk_free_pct":27.6,"mem_used":0,"mem_total":0},
+  "system": {"t_ms":0,"load":[5.2,4.5,4.3],"ncpu":18,"pressure":"normal","thermal":"nominal","swap_used":589824,"swap_trend":"steady","disk_free_pct":27.6,"mem_used":0,"mem_total":0,"cpu_pct":12.4,"disk_free":226492416000,"power":"AC power","low_power":false},
   "counts": {"error":0,"warning":1,"info":0},
   "open": [ {finding}, ... ],
   "celador": {"state":"ok|degraded","why":["..."]},
@@ -322,6 +369,10 @@ globs); it closes when the item goes away or its tier drops below iffy.
 ```
 
 Any value that couldn't be read is `null` (or `"unknown"` in text), never 0.
+`system.cpu_pct` is the CPU in use now: every readable process with a
+measured rate, summed, as a percent of all cores (null before the second
+process sample). `power` is `AC power`, `battery` or `UPS`, null when not
+read; `low_power` is null when not read.
 `icon` is `red` for an open error, `yellow` for an open warning or a suspected
 emergency with a distress signal, `plain` otherwise; `celador_health` (Celador's
 own degradation) never colours the icon and is shown apart (`celador`).

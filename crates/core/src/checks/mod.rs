@@ -5,7 +5,10 @@
 pub mod gateway;
 pub mod jobs;
 pub mod logs;
+pub mod overlap;
 pub mod process;
+// A test builds its fixture days with vec! (clippy::useless_vec).
+#[allow(clippy::useless_vec)]
 pub mod profile;
 pub mod reports;
 pub mod system;

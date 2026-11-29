@@ -572,7 +572,7 @@ fn from_signals(it: &Item, place: Place, file: &FileInfo) -> (Tier, String, Stri
     };
     match place {
         Place::Home | Place::UsrLocal | Place::Applications | Place::Library | Place::PrivilegedHelper | Place::Volume => {
-            if !it.label.is_empty() && it.running == false && sign.is_none() {
+            if !it.label.is_empty() && !it.running && sign.is_none() {
                 // A launchd job not running: no signature to read.
                 return (Tier::ProbablyOkay, w, format!("A launchd job in {}; its program isn't running, so its signature isn't read.", it.plist.rsplit_once('/').map(|x| x.0).unwrap_or("")));
             }

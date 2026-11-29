@@ -8,6 +8,8 @@
 //! - `judge`: verdicts and chronic conditions applied to observations.
 
 pub mod codec;
+// As checks::profile: a test builds its process table with vec!.
+#[allow(clippy::useless_vec)]
 pub mod day;
 pub mod hist;
 pub mod judge;

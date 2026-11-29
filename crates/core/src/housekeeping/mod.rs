@@ -637,7 +637,7 @@ pub fn group_leftovers(found: Vec<Found>, min_bytes: u64, account: &dyn Fn(u32) 
         let size = size_text(Some(total), partial);
         let title = if confirmed { format!("Left over from a removed app: {display} — {where_}, {size}") } else { format!("Possibly left over: {display} — {where_}, {size}") };
         let mut targets: Vec<Target> = fs.iter().map(|f| f.target.clone()).collect();
-        targets.sort_by(|a, b| b.size.unwrap_or(0).cmp(&a.size.unwrap_or(0)));
+        targets.sort_by_key(|t| std::cmp::Reverse(t.size.unwrap_or(0)));
         out.push(Suggestion {
             kind: Kind::Leftover,
             key: display.clone(),
@@ -657,7 +657,7 @@ pub fn group_leftovers(found: Vec<Found>, min_bytes: u64, account: &dyn Fn(u32) 
             mem: None,
         });
     }
-    out.sort_by(|a, b| b.size.unwrap_or(0).cmp(&a.size.unwrap_or(0)));
+    out.sort_by_key(|x| std::cmp::Reverse(x.size.unwrap_or(0)));
     out
 }
 
@@ -793,6 +793,6 @@ pub fn unused_apps(apps: &[AppRec], now_ms: u64, days: u64, running: &[String], 
             mem: None,
         });
     }
-    out.sort_by(|a, b| b.size.unwrap_or(0).cmp(&a.size.unwrap_or(0)));
+    out.sort_by_key(|x| std::cmp::Reverse(x.size.unwrap_or(0)));
     (out, unknown)
 }

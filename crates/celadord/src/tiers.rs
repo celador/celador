@@ -98,7 +98,8 @@ pub struct TierState {
     /// was already made for this pass.
     pub followed_up: bool,
     /// Inventory requests waiting for the pass: (fd, request id, tier filter).
-    pub waiters: Vec<(i32, J, Option<Tier>)>,
+    /// Inventory requests waiting for the pass: (fd, id, (tier, rows per tier)).
+    pub waiters: Vec<(i32, J, (Option<Tier>, Option<usize>))>,
     pub last: Summary,
     pub passes: u64,
     pub users: HashMap<u32, String>,
@@ -258,7 +259,7 @@ impl Daemon {
     /// Start a pass: read the file signals of every program first (on the
     /// I/O thread); the pass runs when they arrive. `reply`: an inventory
     /// request waiting for it.
-    pub fn tier_start(&mut self, reply: Option<(i32, J, Option<Tier>)>) {
+    pub fn tier_start(&mut self, reply: Option<(i32, J, (Option<Tier>, Option<usize>))>) {
         let asked = reply.is_some();
         if let Some(r) = reply {
             self.tiers.waiters.push(r);
@@ -335,8 +336,8 @@ impl Daemon {
         }
         let waiters = std::mem::take(&mut self.tiers.waiters);
         if !waiters.is_empty() {
-            for (fd, id, filter) in waiters {
-                let v = self.inventory_json(&items, &judged, filter);
+            for (fd, id, (filter, per_tier)) in waiters {
+                let v = self.inventory_json(&items, &judged, filter, per_tier);
                 self.send(fd, &celador_core::protocol::ok(&id, v));
             }
         }
@@ -588,12 +589,12 @@ impl Daemon {
             let title = if j.reason.is_empty() { format!("{head}: {}", j.what) } else { format!("{head}: {} — {}", j.what, j.reason) };
             let mut o = Observation::new(tier::CHECK, &it.name, level, title)
                 .detail(format!(
-                    "{} · {} · {}{}{}",
+                    "{} · {} · {}{} · inventory {}",
                     if it.path.is_empty() { it.label.as_str() } else { it.path.as_str() },
                     { let st = it.starts_text(); if st.is_empty() { "set to start".to_string() } else { st } },
                     j.why,
                     if it.mem > 0 { format!(" · holds {}", celador_core::util::fmt_bytes(it.mem)) } else { String::new() },
-                    format!(" · inventory {}", it.id())
+                    it.id()
                 ))
                 .label(&it.label);
             o.uid = it.uid.unwrap_or(u32::MAX);
@@ -615,8 +616,10 @@ impl Daemon {
     /// The same program and job with the same judgement in several accounts
     /// is one row listing the users. If the reply would come near the
     /// client's buffer, the typical rows are left out with a note (ask for
-    /// `tier: typical` on its own).
-    pub fn inventory_json(&self, items: &[Item], judged: &[Judgement], filter: Option<Tier>) -> J {
+    /// `tier: typical` on its own). `per_tier`: at most that many rows of
+    /// each tier (the biggest), as the menu shows them; `counts` still
+    /// counts them all.
+    pub fn inventory_json(&self, items: &[Item], judged: &[Judgement], filter: Option<Tier>, per_tier: Option<usize>) -> J {
         let mut idx: Vec<usize> = (0..items.len()).filter(|&i| filter.is_none_or(|t| judged[i].tier == t)).collect();
         idx.sort_by(|&a, &b| judged[b].tier.cmp(&judged[a].tier).then(items[b].mem.cmp(&items[a].mem)));
         let finding = |it: &Item| self.store.open.iter().find(|f| f.check == tier::CHECK && f.detail.contains(&it.id())).map(|f| f.id.clone());
@@ -632,6 +635,18 @@ impl Daemon {
                     rows.push((i, vec![i]));
                 }
             }
+        }
+        let mut row_counts = [0usize; 4];
+        for (first, _) in &rows {
+            row_counts[judged[*first].tier as usize] += 1;
+        }
+        if let Some(k) = per_tier {
+            let mut n = [0usize; 4];
+            rows.retain(|(first, _)| {
+                let t = judged[*first].tier as usize;
+                n[t] += 1;
+                n[t] <= k
+            });
         }
         let row_json = |(first, all): &(usize, Vec<usize>)| {
             let (it, j) = (&items[*first], &judged[*first]);
@@ -692,6 +707,9 @@ impl Daemon {
                 ]),
             ),
             ("notes", json::strs(&notes)),
+            // Rows per tier before `per_tier` cut them (merged rows, so
+            // fewer than `counts` when an item runs in several accounts).
+            ("row_counts", json::obj(tier::TIERS.iter().map(|t| (t.key(), json::u(row_counts[*t as usize] as u64))).collect())),
             ("rows", json::u(out.len() as u64)),
             ("items", json::arr(out)),
         ])

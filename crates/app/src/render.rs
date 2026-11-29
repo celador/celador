@@ -10,6 +10,8 @@ use objc2_app_kit::{
     NSBezierPath, NSBitmapImageFileType, NSBitmapImageRep, NSColor, NSControlStateValueOn, NSDeviceRGBColorSpace, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSMenu, NSStringDrawing,
 };
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
+use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask};
+use objc2::{MainThreadMarker, MainThreadOnly};
 
 pub struct Canvas {
     pub rep: Retained<NSBitmapImageRep>,
@@ -275,4 +277,38 @@ pub fn menu_png(menu: &NSMenu, expand: bool, scale: f64) -> Vec<u8> {
         }
     });
     cv.png()
+}
+
+/// A view (the panel) drawn offscreen at `scale`, in the light appearance:
+/// put in a borderless window that is never ordered on screen, then drawn
+/// into a bitmap.
+pub fn view_png(mtm: MainThreadMarker, view: &NSView, scale: f64) -> Vec<u8> {
+    let f = view.frame();
+    // SAFETY: NSWindow's designated initializer; the window is never shown
+    // and is released (setReleasedWhenClosed false, dropped here).
+    let win = unsafe { NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), f, NSWindowStyleMask::Borderless, NSBackingStoreType::Buffered, true) };
+    // SAFETY: we hold the only reference; AppKit doesn't release it.
+    unsafe { win.setReleasedWhenClosed(false) };
+    // SAFETY: AppKit's appearance name constant.
+    if let Some(ap) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }) {
+        win.setAppearance(Some(&ap));
+    }
+    win.setOpaque(false);
+    win.setBackgroundColor(Some(&NSColor::clearColor()));
+    win.setContentView(Some(view));
+    view.layoutSubtreeIfNeeded();
+    let cv = Canvas::new(f.size.width, f.size.height, scale);
+    let b = view.bounds();
+    view.cacheDisplayInRect_toBitmapImageRep(b, &cv.rep);
+    win.setContentView(None);
+    cv.png()
+}
+
+/// An app icon drawn once into a small bitmap: NSWorkspace's icon loads
+/// its pixels lazily, and an icon drawn before they are in shows a blank
+/// placeholder (seen in offscreen snapshots).
+pub fn loaded_icon(img: &NSImage) -> Retained<NSImage> {
+    let cv = Canvas::new(20.0, 20.0, 2.0);
+    cv.draw(|| img.drawInRect(rect(0.0, 0.0, 20.0, 20.0)));
+    cv.image()
 }

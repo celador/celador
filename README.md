@@ -10,7 +10,10 @@ across every account, and keeps a list of what it finds.
   levels: debug, info, warning, error.
 - A menu bar app shows a plain eye on a healthy day, a yellow mark for a
   warning and a red mark only when the machine itself is in trouble. Clicking
-  it lists what should be fixed, each item with its fix.
+  it opens a panel that names the cause ("Load 41 on 18 cores for 6m; top:
+  Xcode, cargo x5, node"), shows that resource over the last hour and who
+  uses it, with the fix as a button; everything else is one click further,
+  in "All readings". Right-click for the whole menu.
 - After every restart it explains how the last session ended (a clean
   shutdown, a slow one, or an unexpected end) and writes a postmortem of the
   15 minutes before it.
@@ -63,7 +66,7 @@ Three programs, all Rust, in one cargo workspace:
 |---|---|---|
 | `celadord` | root, LaunchDaemon `ai.elier.celador` | all monitoring, the record, the checks, the emergency response, and a fixed set of fix actions |
 | `celador` | whoever runs it | the CLI; talks to the daemon over the socket and does nothing privileged itself |
-| `Celador.app` | each logged-in user, LaunchAgent `ai.elier.celador-tray` | the menu bar icon and menu; runs Claude and Tidy handoffs as its own account |
+| `Celador.app` | each logged-in user, LaunchAgent `ai.elier.celador-tray` | the menu bar icon, its panel and menus; runs Claude and Tidy handoffs as its own account |
 
 - **The daemon** has one event thread (a kqueue loop: timers, file events, the
   socket, the log pipe), an I/O thread for every file read and write, and a
@@ -76,15 +79,28 @@ Three programs, all Rust, in one cargo workspace:
 - **Checks.** Memory pressure, swap growth and swap-out rate (never a swap
   percentage: macOS allocates swap on demand), disk, thermal, runaway CPU,
   memory hogs and leaks (with VMs judged against their configured guest
-  memory), crash and restart loops, leftover dev processes, hang, panic and
+  memory, and local model servers such as Ollama only under memory
+  pressure), crash and restart loops, leftover dev processes, hang, panic and
   Jetsam reports (only system memory kills count as distress), log error
-  spikes, and an optional agent-gateway liveness check. The full catalog is in
-  SPEC.md "Check catalog".
+  spikes, and an optional agent-gateway liveness check. The load, memory
+  pressure and swap growth findings, a possible hang and the postmortem name
+  who: the top 3 contributor groups for the pressured resource, with account
+  names ("Top memory: llama-server x2 (bob) 46.6 GB, colima
+  (bob) 16.4 GB, …"). The full catalog is in SPEC.md "Check catalog".
 - **The machine profile.** Celador learns what is normal for each program on
   this Mac (time-weighted histograms over 28 days, per program, user and
   metric) and flags what is far past its own normal. A problem never becomes
   normal by lasting: samples under an open finding are kept out of that
   program's metric.
+- **No flapping.** Free disk and runaway CPU have hysteresis (free disk clears
+  2 points above the level that opened it, a runaway under 60% of a core).
+  Thermal pressure must last 2 minutes and clears after 5 below. A thermal,
+  CPU or loop finding seen again within 30 minutes of closing continues with
+  the same id and an "again" count. An Apple job relaunching after a SIGHUP
+  (a reload) is info.
+- **One finding per process.** A process far past its own normal and past a
+  fixed bar (runaway CPU; memory hog or leak) opens one finding, the profile
+  one, with the fixed bar's numbers in its detail.
 - **Sysadmin judgement.** Everything running and everything set to start gets
   a tier: Typical, Probably okay, Iffy ("worth a look", info) or WTF (a
   warning), from a shipped catalog (`catalog/catalog.json`) plus signals such
@@ -98,11 +114,15 @@ Three programs, all Rust, in one cargo workspace:
   the daemon compares with the last session, using the clean-stop record,
   utmpx shutdown records and new reports, and classifies the end (daemon
   restart, clean OS shutdown, slow shutdown, unexpected end, uncertain).
+  An unexpected-end or stall error an older build left open is classified
+  again at start from the evidence it records; if the current code calls it
+  info, it closes as `reclassified`.
 - **Emergency.** Five independent signals: memory (pressure critical for
   30 s), CPU (load above 4x the cores for 60 s), screen (the menu bar app on
   screen can't get an answer from WindowServer for two pings), daemon starved
-  (its own timers late, not self-caused), and reports (a WindowServer or
-  loginwindow hang, or a Jetsam report with system memory kills). One signal
+  (its own timers late beyond what its own CPU time explains), and reports
+  (a WindowServer or loginwindow hang, or a Jetsam report with system memory
+  kills). One signal
   is only a suspicion. A resource signal plus a distress signal from a
   different source, still there 10 s later, is confirmed. Then it acts on
   contributor groups (launchd coalitions, so a simulator or a VM is one
@@ -286,7 +306,7 @@ paths, process match and log globs are all config keys.
     target/release/celadord run --dev --data-dir /tmp/celdev   # dev daemon, no root; socket in the data dir
     target/release/celador --dev-dir /tmp/celdev status
     scripts/live_tests.py all        # live tests against a dev daemon (cleans up after itself)
-    scripts/live_app.py states|t15|quit|budget [M]             # menu bar app tests (user's own GUI domain)
+    scripts/live_app.py states|t15|quit|hero|budget [M]        # menu bar app tests (user's own GUI domain)
     scripts/test-install.sh          # install and uninstall dry-run checks
     scripts/budget_scenarios.py <scenario> [minutes]           # the budget measurements below
     target/release/celadord groups   # contributor groups as formed right now (read-only)
@@ -333,6 +353,29 @@ sample 0.4 ms). In warning mode (2 s sampling) as root: 0.58 to 0.88%.
 
 **Celador.app, idle**, 30 minutes, menu closed, pinged every 10 s: **0.019%**
 of one core (0.14 wakeups/s), footprint 12.1 / 12.2 MB (resident 72 MB).
+With the panel (2026-11-25, 10 minutes, panel closed, dev daemon with 38 open
+findings): **0.0175%** of one core (105 ms CPU in 602 s, 0.28 wakeups/s, all
+of it the pings), footprint 13.6 MB average, 14.0 MB peak. The panel has no
+timers and keeps nothing while closed; it was not measured open (it is only
+ever opened by a click).
+
+**Celador.app with a real Mac's state** (2026-11-27). The installed app
+(c4d9bc0) read 52 MB 20 s after login and 59 MB after 23 h; on 2026-11-27,
+an hour after login, libproc read 41.3 MB footprint, 19.7 MB resident. In dev
+mode, against a dev daemon restored from a copy of the installed state.json
+(21 open findings; an inventory of 1,219 items, 568 KB of JSON), the app
+idles at **11.8 MB**. After 40 panel and menu open/close cycles, driven
+offscreen with `--test-cycle` (nothing on screen), c4d9bc0's app code kept
+**24.2 MB** (peak 38 MB; live heap 11.0 MB, because the whole inventory and
+the filled menu stayed after the menu closed). Since card 6b it keeps
+**19.4 MB** (peak 29 MB, with the test's offscreen render; live heap 5.7 MB):
+once the panel and the menu are both closed, the app drops the panel's
+window, the menu's items, the inventory and the Chronic list, and it asks for
+the 25 inventory rows per tier the menu shows (`per_tier`), not the whole
+list. The rest is malloc fragmentation and AppKit's one-time text and control
+caches. The installed 41 to 59 MB was not reproduced in dev; a panel window
+on a real screen (its backing store) can't be measured offscreen, so the
+number to trust is `footprint` on the installed app after the update.
 
 | target (SPEC) | result |
 |---|---|
@@ -340,7 +383,7 @@ of one core (0.14 wakeups/s), footprint 12.1 / 12.2 MB (resident 72 MB).
 | daemon: < 4 MB footprint | **miss**: 7.2 MB unprivileged, ~10.8 MB as root |
 | daemon: sample p95 < 5 ms | **miss** for the process tick (13.9 ms dev, ~18 ms root); pass for the system sample (0.4 ms) |
 | log stream child: < 0.5% | **miss** (1.23%; 4.4% in an earlier 10-minute run), so `log_stream` ships off |
-| menu bar app: 0% idle, < 30 MB | footprint passes; CPU is not literally 0 (see below) |
+| menu bar app: 0% idle, < 30 MB | footprint passes in dev with a real Mac's state (11.8 MB idle, 19.4 MB after heavy use); the installed c4d9bc0 read 41 to 59 MB, to re-measure after the 6b update; CPU is not literally 0 (see below) |
 | log storm and slow client stay bounded | pass: the storm log was skipped and counted, every slow client was dropped at its 1 MB buffer |
 
 Causes of the misses:
@@ -387,6 +430,12 @@ helper processes (`mdls`, `launchctl`). Binary sizes (release, arm64):
   page cache. Files are read only when the hog or leak rule would otherwise
   fire, only if they are regular files owned by the VM's owner, at most
   256 KB, cached.
+- **Local model servers.** A catalog entry with `model_server` (Ollama,
+  MLX LM) names a local model server, matched by program path or, for an
+  interpreter, its command (uv's `tools/mlx-lm/bin/python`). Each process is
+  decided once per catalog load, and only once it is big enough for the hog
+  or leak rule. While memory pressure is normal such a process opens neither;
+  at warn or critical the usual rules apply.
 - **JetsamEvent kill reasons.** Each report is a JSON header line plus a JSON
   body; killed entries in `processes[]` carry `"reason"`. System memory
   reasons (`jetsam_memory_reasons`): `low-swap`, `vm-pageshortage`,
@@ -424,14 +473,16 @@ helper processes (`mdls`, `launchctl`). Binary sizes (release, arm64):
 | `libc` | daemon, CLI, core | the kernel APIs: sysctl, proc_pidinfo/proc_pid_rusage/proc_pidpath/proc_pidfdinfo, kqueue, host_statistics64, statfs, getutxent, getpeereid (csops is declared by hand) |
 | `tinyjson` | daemon, CLI, core, app | the one small JSON crate, no dependencies of its own: config, catalog, the socket protocol, events, state files |
 | `objc2` | app | Objective-C runtime messaging for AppKit, with checked class and selector use |
-| `objc2-foundation`, `objc2-app-kit` | app | typed bindings for a plain NSStatusItem and NSMenu, the icon drawn with NSBezierPath, the offscreen snapshot; default features off |
+| `objc2-foundation`, `objc2-app-kit` | app | typed bindings for the NSStatusItem, its panel (an NSPanel of labels, buttons, image views and one view drawn with NSBezierPath) and NSMenus, the icon, the offscreen snapshot; default features off |
 | `objc2-encode`, `objc2-core-foundation`, `dispatch2`, `bitflags` | app (pulled in by the objc2 crates) | dependencies of the objc2 crates; not used directly |
 
 No sysinfo, tokio or other async runtime, clap, tauri, winit, tao or
 tray-icon. The daemon links IOKit and CoreFoundation (the power source) and
 Foundation through the Objective-C runtime (Low Power Mode), +128 KB of
 footprint. All `unsafe` code is in `crates/core/src/ffi/` (and the app's own
-`crates/app/src/ffi.rs`), each block with a SAFETY comment.
+`crates/app/src/ffi.rs`, plus the AppKit calls objc2 marks unsafe in the
+app's `ui.rs`, `panel_ui.rs` and `render.rs`), each block with a SAFETY
+comment.
 
 | crate in this workspace | what |
 |---|---|

@@ -9,7 +9,7 @@ use crate::state::State;
 use celador_core::checks::{gateway::GatewayCheck, jobs::JobChecks, logs::LogChecks, process::ProcChecks, reports::ReportChecks, system::SystemChecks};
 use celador_core::classify::KnownServices;
 use celador_core::config::Config;
-use celador_core::emergency::{Action, Emergency, Inputs, KillPolicy, Op, Phase, Screen};
+use celador_core::emergency::{Action, Emergency, Inputs, KillPolicy, Op, Phase, Resource, Screen};
 use celador_core::ffi::{kq, sys};
 use celador_core::findings::{Event, FindingStore, IgnoreCtx, Level, Observation};
 use celador_core::json::{self, J};
@@ -17,6 +17,7 @@ use celador_core::launchd::LaunchItem;
 use celador_core::sample::{Proc, ProcSampler, SysReader, SysSample};
 use celador_core::session::Session;
 use celador_core::suspended::{Suspended, SuspendedList};
+use celador_core::who::{self, Who};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::net::UnixListener;
 use std::process::Child;
@@ -31,6 +32,8 @@ pub const K_WAKE: usize = 7;
 
 /// Events handled per kqueue wake (bounded work per iteration).
 pub const MAX_EVENTS_PER_WAKE: usize = 64;
+/// Groups per resource in the panel's share list (`top`'s `groups`).
+pub const SHARE_GROUPS: usize = 16;
 
 pub fn tag(kind: usize, v: usize) -> usize {
     (kind << 32) | (v & 0xffff_ffff)
@@ -137,6 +140,9 @@ pub const TICK_PARTS: [&str; 6] = ["sample", "prof_fold", "record", "launchd", "
 pub struct TickParts {
     pub t_ms: u64,
     pub us: [u64; 6],
+    /// Where the process sample's pass spent its time (per kind of read,
+    /// own CPU and page-ins, how far it got).
+    pub pass: celador_core::sample::PassStats,
 }
 
 impl TickParts {
@@ -156,6 +162,7 @@ impl TickParts {
             ("slowest_part", json::s(part)),
             ("slowest_part_us", json::u(us)),
             ("parts_us", json::obj(TICK_PARTS.iter().zip(self.us).map(|(k, v)| (*k, json::u(v))).collect())),
+            ("sample_pass", self.pass.to_json()),
         ])
     }
 }
@@ -209,7 +216,7 @@ impl Latency {
             ("p95_us", json::u(p95 as u64)),
             ("p99_us", json::u(p99 as u64)),
             ("max_us", json::u(self.max_us)),
-            ("procs_avg", json::u(if self.n > 0 { self.procs_sum / self.n } else { 0 })),
+            ("procs_avg", json::u(self.procs_sum.checked_div(self.n).unwrap_or(0))),
             ("procs_at_max", json::u(self.procs_at_max as u64)),
         ])
     }
@@ -292,7 +299,11 @@ impl Health {
         if let Some(t) = self.slow_tick.filter(|t| !r.is_empty() && now.saturating_sub(t.t_ms) < 600_000) {
             let (part, us) = t.slowest();
             let at = celador_core::util::fmt_time(t.t_ms);
-            r.push(format!("slowest process tick {} ms at {}, most in {part} ({} ms)", t.total_us() / 1000, at.get(11..).unwrap_or(&at), us / 1000));
+            let mut line = format!("slowest process tick {} ms at {}, most in {part} ({} ms)", t.total_us() / 1000, at.get(11..).unwrap_or(&at), us / 1000);
+            if part == "sample" && t.pass.wall_ns > 0 {
+                line.push_str(&format!(": {}", t.pass.summary()));
+            }
+            r.push(line);
         }
         r
     }
@@ -320,6 +331,9 @@ pub struct Daemon {
     pub suspended_dirty: bool,
     pub sysc: SystemChecks,
     pub procc: ProcChecks,
+    /// This tick's process-check observations, held for the profile checks'
+    /// reconcile so the two fold into one finding per process.
+    pub proc_obs: Option<Vec<Observation>>,
     pub jobc: JobChecks,
     pub repc: ReportChecks,
     pub logc: LogChecks,
@@ -356,6 +370,9 @@ pub struct Daemon {
     pub distress_report: Option<(u64, String)>,
     pub late_streak: u32,
     pub busy_until_up: u64,
+    /// The event thread's CPU clock at the start and end of recent loop
+    /// iterations: how much of a late timer Celador's own computing explains.
+    pub own_cpu: celador_core::emergency::OwnCpu,
     pub console_uid: Option<u32>,
     /// (power source, Low Power Mode), polled every 30 s.
     pub power: (Option<u8>, Option<bool>),
@@ -393,6 +410,15 @@ pub struct Daemon {
     pub sample_us_last: u64,
     pub sample_us_max: u64,
     pub proc_ticks: u64,
+    /// The top contributor groups (memory, CPU) and the process tick they
+    /// were built on: named in the load, memory pressure and swap growth
+    /// findings and while a hang is suspected (who.rs).
+    pub who: Option<(u64, Vec<Who>, Vec<Who>)>,
+    /// Account names by uid, looked up once per account.
+    pub accounts: HashMap<u32, String>,
+    /// While a hang is suspected or confirmed: the top groups for the
+    /// pressured resource.
+    pub emergency_top: Option<(Resource, Vec<Who>)>,
     pub sample_allocs: u64,
     pub sys_us_last: u64,
     /// Sample latency per sample type: the system sample (with its checks
@@ -515,9 +541,43 @@ impl Daemon {
     }
 
     pub fn reconcile(&mut self, now: u64, obs: Vec<Observation>, ran: &[&str]) {
+        // A catalog group's members get no per-process new-program or
+        // long-running info (the group is judged as one).
+        let obs = celador_core::classify::drop_grouped_info(obs, self.sampler.table());
         let obs = self.judge_obs(obs);
+        // One finding per process (checks::overlap): the process checks'
+        // observations wait for the profile checks', which proc_tick runs
+        // next; the two are reconciled together.
+        if ran == celador_core::checks::process::CHECKS {
+            self.proc_obs = Some(obs);
+            return;
+        }
+        if ran == celador_core::checks::profile::CHECKS {
+            if let Some(fixed) = self.proc_obs.take() {
+                return self.reconcile_procs(now, fixed, obs);
+            }
+        }
+        self.reconcile_judged(now, obs, ran);
+    }
+
+    fn reconcile_judged(&mut self, now: u64, obs: Vec<Observation>, ran: &[&str]) {
         let ctx = Ctx { uptime_s: now.saturating_sub(self.boot_ms) / 1000, table: self.sampler.table() };
         let evs = self.store.reconcile(now, obs, ran, &ctx);
+        self.emit(evs);
+    }
+
+    /// The process checks and the profile checks of one tick, both already
+    /// judged: after ignores, a profile check and a fixed check about the
+    /// same process fold into one finding (checks::overlap), then each list
+    /// is reconciled with its own checks.
+    fn reconcile_procs(&mut self, now: u64, mut fixed: Vec<Observation>, mut prof: Vec<Observation>) {
+        use celador_core::checks::{overlap, process, profile};
+        let ctx = Ctx { uptime_s: now.saturating_sub(self.boot_ms) / 1000, table: self.sampler.table() };
+        fixed.retain(|o| !self.store.ignored(o, &ctx));
+        prof.retain(|o| !self.store.ignored(o, &ctx));
+        overlap::fold(&mut fixed, &mut prof, &self.store.open);
+        let mut evs = self.store.reconcile(now, fixed, process::CHECKS, &ctx);
+        evs.extend(self.store.reconcile(now, prof, profile::CHECKS, &ctx));
         self.emit(evs);
     }
 
@@ -537,6 +597,33 @@ impl Daemon {
         }
         self.state_dirty = true;
         self.emit(evs);
+    }
+
+    /// At start: re-classify restored unclean_end and shutdown_stall errors
+    /// with the current code from the evidence their detail records. One
+    /// the current code calls info closes as `reclassified` (the close event
+    /// names the new verdict) and the info takes its place; the postmortem
+    /// file stays as written.
+    pub fn reclassify_restored_ends(&mut self) {
+        // A shutdownStall report is known by its name: no file is read here.
+        let rs = celador_core::session::rejudge_restored(&self.store.open, &self.cfg, &|_| None);
+        let now = sys::now_ms();
+        for r in rs {
+            let evs = celador_core::session::close_rejudged(&mut self.store, now, &r);
+            self.emit(evs);
+            if let Some(msg) = r.info {
+                self.info("info", msg);
+            }
+            if let Some((o, seen_ms)) = r.finding {
+                let fp = o.fingerprint();
+                self.add_event_findings(now, vec![o]);
+                // It ends when the restored finding would have.
+                if let Some(f) = self.store.open.iter_mut().find(|f| f.fp == fp) {
+                    f.seen_ms = f.seen_ms.min(seen_ms);
+                }
+            }
+            self.state_dirty = true;
+        }
     }
 
     pub fn add_event_findings(&mut self, now: u64, obs: Vec<Observation>) {
@@ -574,6 +661,9 @@ impl Daemon {
             let wait = self.next_deadline().saturating_sub(up);
             let n = self.kq.wait(&mut evs, Some(wait));
             let t0 = up_ms();
+            let cpu0 = sys::thread_cpu_ns();
+            let pg0 = sys::self_pageins();
+            self.own_cpu.mark(t0, cpu0);
             for ev in evs.iter().take(n) {
                 let kind = ev.udata as usize >> 32;
                 let val = ev.udata as usize & 0xffff_ffff;
@@ -600,9 +690,14 @@ impl Daemon {
                 self.on_timers();
             }
             self.busy_until_up = up_ms();
+            let cpu1 = sys::thread_cpu_ns();
+            self.own_cpu.mark(self.busy_until_up, cpu1);
             let busy = self.busy_until_up.saturating_sub(t0);
             if busy > 1000 {
-                self.health.mark("event loop busy", sys::now_ms(), format!("{busy} ms in one iteration"));
+                // Its own CPU time and page-ins say how much of it was
+                // Celador computing and how much waiting on the system.
+                let pg = sys::self_pageins().saturating_sub(pg0);
+                self.health.mark("event loop busy", sys::now_ms(), format!("{busy} ms in one iteration, {} ms of it own CPU, {pg} own page-ins", cpu1.saturating_sub(cpu0) / 1_000_000));
             }
             if let Some(code) = self.exit_code {
                 self.shutdown();
@@ -645,11 +740,13 @@ impl Daemon {
         }
         if up >= self.next_sys {
             let late = up - self.next_sys;
-            // Lateness Celador caused itself: the loop was still busy past
-            // the deadline.
-            let self_caused = self.busy_until_up > self.next_sys;
+            // Lateness Celador caused itself is what its event thread spent
+            // computing since the deadline (its CPU clock); time it spent
+            // waiting on the system (blocked in kernel calls, paging in,
+            // given no CPU) is not Celador's own busy time.
+            let own_cpu_ms = self.own_cpu.since(self.next_sys, sys::thread_cpu_ns());
             self.next_sys = up + self.interval(self.cfg.sys_interval_s, now);
-            self.sys_tick(now, up, late, self_caused);
+            self.sys_tick(now, up, late, own_cpu_ms);
         }
         if up >= self.next_proc {
             self.next_proc = up + self.interval(self.cfg.proc_interval_s, now);
@@ -750,20 +847,24 @@ impl Daemon {
         }
     }
 
-    fn sys_tick(&mut self, now: u64, up: u64, late: u64, self_caused: bool) {
+    fn sys_tick(&mut self, now: u64, up: u64, late: u64, own_cpu_ms: u64) {
         if self.paused(now) {
             return;
         }
         let t0 = sys::uptime_ns();
         // Daemon starved: more than late_ms late, three in a row, not
-        // explained by Celador's own busy time.
-        let (streak, self_late) = celador_core::emergency::starved_tick(self.late_streak, late, self_caused, &self.cfg);
+        // explained by the CPU time Celador's own thread used.
+        let (streak, self_late) = celador_core::emergency::starved_tick(self.late_streak, late, own_cpu_ms, &self.cfg);
         self.late_streak = streak;
         if self_late {
-            self.health.mark("timer late because Celador was busy", now, format!("{late} ms"));
+            self.health.mark("timer late because Celador was busy", now, format!("{late} ms, {own_cpu_ms} ms of it own CPU"));
         }
         let nprocs = self.sampler.table().len() as u32;
         let mut s = self.sysr.read(now, sys::uptime_ns(), late.min(u32::MAX as u64) as u32, nprocs);
+        if self.cfg.dev && self.emergency.injected.pressure {
+            // Dev only (`dev_inject pressure`): memory pressure reads critical.
+            s.pressure = Some(4);
+        }
         if up >= self.power_next_up {
             self.power_next_up = up + self.cfg.power_poll_s * 1000;
             self.poll_power();
@@ -776,7 +877,11 @@ impl Daemon {
             self.health.mark("I/O queue full", now, "a system sample was not recorded".into());
         }
         let mut notes = Vec::new();
-        let ev = self.sysc.eval(&s, &self.cfg, &mut notes);
+        let mut ev = self.sysc.eval(&s, &self.cfg, &mut notes);
+        if who::wanted(&ev.obs) {
+            let (m, c) = self.top_groups(now);
+            who::annotate(&mut ev.obs, &m, &c);
+        }
         self.prof_fold_sys(&s, now);
         self.last_sys = s;
         self.reconcile(now, ev.obs, celador_core::checks::system::CHECKS);
@@ -786,9 +891,90 @@ impl Daemon {
         self.emergency_tick(now, up);
     }
 
+    /// The top contributor groups for memory and CPU, built at most once per
+    /// process sample (read-only: grouping only, never the dev registry).
+    pub fn top_groups(&mut self, now: u64) -> (Vec<Who>, Vec<Who>) {
+        if let Some((t, m, c)) = &self.who {
+            if *t == self.proc_ticks {
+                return (m.clone(), c.clone());
+            }
+        }
+        let pol = KillPolicy { self_pid: self.self_pid, protect: self.cfg.protect.clone(), dev: false, registered: Default::default() };
+        let table = self.sampler.table();
+        let groups = celador_core::groups::build(table, &self.cfg, &pol, now);
+        let accounts = &mut self.accounts;
+        let mut name = |uid: u32| accounts.entry(uid).or_insert_with(|| sys::user_name(uid).unwrap_or_else(|| format!("user {uid}"))).clone();
+        let m = who::top(&groups, table, Resource::Memory, who::TOP, &mut name);
+        let c = who::top(&groups, table, Resource::Cpu, who::TOP, &mut name);
+        self.who = Some((self.proc_ticks, m.clone(), c.clone()));
+        (m, c)
+    }
+
+    /// The menu bar panel's share list (`top`'s `groups`): every account's
+    /// and root's contributor groups, merged by name and account, the top
+    /// `SHARE_GROUPS` by CPU and by memory. Built only when a client asks
+    /// for `top` (the panel asks while it is open), never on a timer.
+    pub fn share_groups(&mut self, now: u64) -> J {
+        let pol = KillPolicy { self_pid: self.self_pid, protect: self.cfg.protect.clone(), dev: false, registered: Default::default() };
+        let table = self.sampler.table();
+        let groups = celador_core::groups::build(table, &self.cfg, &pol, now);
+        let accounts = &mut self.accounts;
+        let mut name = |uid: u32| accounts.entry(uid).or_insert_with(|| sys::user_name(uid).unwrap_or_else(|| format!("user {uid}"))).clone();
+        let m = who::top(&groups, table, Resource::Memory, SHARE_GROUPS, &mut name);
+        let c = who::top(&groups, table, Resource::Cpu, SHARE_GROUPS, &mut name);
+        let restricted = table.iter().filter(|p| p.restricted).count();
+        // Each line's processes the panel's hero may offer to force quit
+        // with `force_quit`: what `force_quit` itself would allow (outside
+        // the never-kill and protect lists; in dev mode only registered test
+        // processes), of root or a watched account.
+        let (policy, never, watched) = (&self.policy, &self.cfg.never_kill_paths, &self.cfg.watched_uids);
+        let may = |p: &Proc| policy.check(p).is_ok() && !never.iter().any(|x| !x.is_empty() && p.path.starts_with(x.as_str())) && (p.uid == 0 || watched.contains(&p.uid));
+        let line = |w: &who::Who, r: Resource| {
+            let (idx, n) = who::procs(w, &groups, table, r, now, who::PROCS, &may);
+            let ps: Vec<&Proc> = idx.iter().map(|&i| &table[i]).collect();
+            who::to_json_with(w, &ps, n, now)
+        };
+        json::obj(vec![
+            ("cpu", json::arr(c.iter().map(|w| line(w, Resource::Cpu)).collect())),
+            ("memory", json::arr(m.iter().map(|w| line(w, Resource::Memory)).collect())),
+            ("processes", json::u(table.len() as u64)),
+            ("not_readable", json::u(restricted as u64)),
+        ])
+    }
+
+    /// The resource a suspected or confirmed hang names its top groups for:
+    /// the resource signal, else memory at warn or worse, else CPU when the
+    /// load is above its warning level, else memory.
+    fn hang_resource(&self) -> Resource {
+        if let Some(r) = self.emergency.last_signals.resource() {
+            return r;
+        }
+        let s = &self.last_sys;
+        if matches!(s.pressure, Some(2) | Some(4)) {
+            return Resource::Memory;
+        }
+        if s.load1().is_some_and(|l| l > self.cfg.load_warn_factor * s.ncpu as f64) {
+            return Resource::Cpu;
+        }
+        Resource::Memory
+    }
+
+    /// ". Top memory: …" for an event, or nothing.
+    fn top_suffix(&self) -> String {
+        match &self.emergency_top {
+            Some((r, w)) if !w.is_empty() => format!(". {}", who::detail(w, *r)),
+            _ => String::new(),
+        }
+    }
+
     pub fn sample_procs(&mut self, now: u64) {
         let leak_step = (self.cfg.leak_s * 1000 / 6).max(1000);
+        self.sampler.budget_ms = self.cfg.proc_budget_ms;
         self.sampler.sample(now, sys::uptime_ns(), leak_step);
+        let notes = std::mem::take(&mut self.sampler.notes);
+        if !notes.is_empty() {
+            self.debug(notes);
+        }
     }
 
     fn proc_tick(&mut self, now: u64) {
@@ -796,7 +982,7 @@ impl Daemon {
             return;
         }
         let t0 = sys::uptime_ns();
-        let mut parts = TickParts { t_ms: now, us: [0; 6] };
+        let mut parts = TickParts { t_ms: now, us: [0; 6], pass: Default::default() };
         let mut mark = t0;
         let mut lap = |i: usize, parts: &mut TickParts| {
             let t = sys::uptime_ns();
@@ -807,6 +993,7 @@ impl Daemon {
         self.sample_procs(now);
         self.sample_allocs = (celador_core::ffi::alloc::allocations() - a0) as u64;
         lap(0, &mut parts);
+        parts.pass = self.sampler.pass;
         self.prof_fold(now);
         lap(1, &mut parts);
         {
@@ -819,7 +1006,7 @@ impl Daemon {
             }
         }
         lap(2, &mut parts);
-        if self.proc_ticks % 4 == 0 {
+        if self.proc_ticks.is_multiple_of(4) {
             // The launchd job list costs ~3 ms (one IPC round trip).
             let jobs = celador_core::ffi::launch::jobs();
             self.jobs_seen = jobs.len();
@@ -845,6 +1032,13 @@ impl Daemon {
             self.poll_job_runs(now);
         }
         lap(3, &mut parts);
+        // Catalog groups (the iOS Simulator), decided once per process and
+        // catalog load.
+        celador_core::classify::mark_groups(self.sampler.table_mut(), &self.tiers.catalog, self.tiers.catalog_loaded_ms + 1);
+        // Local model servers (catalog `model_server`), decided once per
+        // process and catalog load; judged against the memory pressure.
+        celador_core::classify::mark_model_servers(self.sampler.table_mut(), &self.tiers.catalog, &self.cfg, self.tiers.catalog_loaded_ms + 1);
+        self.procc.pressure = self.last_sys.pressure;
         let ctx = celador_core::checks::process::ProcCtx { known: &self.known, job_pids: &self.job_pids, self_pid: self.self_pid };
         let obs = self.procc.eval(now, self.sampler.table_mut(), &self.cfg, &ctx);
         lap(4, &mut parts);
@@ -858,6 +1052,11 @@ impl Daemon {
         self.proc_ticks += 1;
         self.reconcile(now, obs, celador_core::checks::process::CHECKS);
         self.prof_checks(now);
+        // Held for the profile checks' reconcile; if that didn't take them,
+        // on their own.
+        if let Some(obs) = self.proc_obs.take() {
+            self.reconcile_judged(now, obs, celador_core::checks::process::CHECKS);
+        }
         self.prune_suspended(now);
         self.w.io(IoJob::LogPoll);
         lap(5, &mut parts);
@@ -1016,6 +1215,13 @@ impl Daemon {
             let table = self.sampler.table_mut();
             self.emergency.evaluate(&i, table, &self.cfg, &self.known, &self.policy)
         };
+        self.emergency_top = if self.emergency.phase != Phase::Normal {
+            let r = self.hang_resource();
+            let (m, c) = self.top_groups(now);
+            Some((r, if r == Resource::Memory { m } else { c }))
+        } else {
+            None
+        };
         for a in actions {
             self.on_emergency_action(now, a);
         }
@@ -1035,7 +1241,11 @@ impl Daemon {
 
     fn emergency_finding(&mut self, now: u64) {
         let summary = self.emergency.summary();
-        let o = Observation::new("emergency", "machine", Level::Error, summary.clone()).detail(summary).ttl(self.cfg.emergency_ttl_s);
+        let detail = match &self.emergency_top {
+            Some((r, w)) if !w.is_empty() => format!("{summary} · {}", who::detail(w, *r)),
+            _ => summary.clone(),
+        };
+        let o = Observation::new("emergency", "machine", Level::Error, summary).detail(detail).ttl(self.cfg.emergency_ttl_s);
         self.add_event_findings(now, vec![o]);
         self.state.last_emergency = Some(self.emergency_json());
         self.state_dirty = true;
@@ -1045,10 +1255,14 @@ impl Daemon {
         match a {
             Action::Suspect { reason } => {
                 let distress = self.emergency.last_signals.distress();
-                let e = Event::new(now, if distress { Level::Warning } else { Level::Info }, "emergency", format!("Possible hang: {reason}"));
+                let e = Event::new(now, if distress { Level::Warning } else { Level::Info }, "emergency", format!("Possible hang: {reason}{}", self.top_suffix()));
                 self.emit(vec![e]);
                 if distress {
-                    let o = Observation::new("possible_hang", "machine", Level::Warning, format!("Possible hang: {reason}"));
+                    let mut o = Observation::new("possible_hang", "machine", Level::Warning, format!("Possible hang: {reason}"));
+                    if let Some((r, w)) = self.emergency_top.as_ref().filter(|x| !x.1.is_empty()) {
+                        o.title = format!("{}; {}", o.title, who::short(w));
+                        o.detail = who::detail(w, *r);
+                    }
                     self.reconcile(now, vec![o], &[]);
                 }
             }
@@ -1074,9 +1288,10 @@ impl Daemon {
                     Level::Error,
                     "emergency",
                     format!(
-                        "Emergency {} (incident {incident}, {} pressure, mode {mode}): {reason}",
+                        "Emergency {} (incident {incident}, {} pressure, mode {mode}): {reason}{}",
                         if continued { "confirmed again" } else { "confirmed" },
-                        resource.name()
+                        resource.name(),
+                        self.top_suffix()
                     ),
                 );
                 self.emit(vec![e]);
@@ -1577,10 +1792,7 @@ impl Daemon {
                     match p.what {
                         PendingKind::Mdls { apps } => self.prof_on_mdls(apps, result),
                         PendingKind::TierMdls { apps } => self.tier_on_mdls(apps, result),
-                        PendingKind::LaunchdRuns { label } => match result.ok().as_deref().and_then(celador_core::checks::jobs::parse_runs) {
-                            Some(n) => self.jobc.set_runs(&label, now, n, &self.cfg),
-                            None => self.jobc.runs_failed(&label, now),
-                        },
+                        PendingKind::LaunchdRuns { label } => self.jobc.set_print(&label, now, result.ok().as_deref(), &self.cfg),
                         PendingKind::Launchctl { msg, uid } => {
                             let tail = match &result {
                                 Ok(_) => String::new(),
@@ -1682,6 +1894,7 @@ impl Daemon {
                 if !changed.is_empty() {
                     self.policy.protect = c.protect.clone();
                     self.store.base_ignores = c.ignores.iter().filter_map(|s| celador_core::findings::IgnoreRule::parse(s)).collect();
+                    self.store.set_quiet(c.quiet_period_s, &c.quiet_checks);
                     let restart_stream = c.log_stream != self.cfg.log_stream;
                     self.cfg = c;
                     self.info("action", format!("config.json applied without a restart; changed: {}", changed.join(", ")));
@@ -2137,13 +2350,13 @@ mod tests {
         let mut h = Health::default();
         let t0 = 1_800_000_000_000u64;
         // A normal tick isn't kept.
-        h.tick(TickParts { t_ms: t0, us: [6_000, 300, 50, 3_000, 900, 400] }, cfg.degraded_sample_ms);
+        h.tick(TickParts { t_ms: t0, us: [6_000, 300, 50, 3_000, 900, 400], ..Default::default() }, cfg.degraded_sample_ms);
         assert!(h.slow_tick.is_none());
-        let slow = TickParts { t_ms: t0 + 1_000, us: [8_950_000, 120_000, 100, 4_000, 60_000, 3_000] };
+        let slow = TickParts { t_ms: t0 + 1_000, us: [8_950_000, 120_000, 100, 4_000, 60_000, 3_000], ..Default::default() };
         assert_eq!(slow.slowest(), ("sample", 8_950_000));
         h.tick(slow, cfg.degraded_sample_ms);
         // A faster slow tick within 10 minutes doesn't replace it.
-        h.tick(TickParts { t_ms: t0 + 60_000, us: [200_000, 0, 0, 0, 0, 0] }, cfg.degraded_sample_ms);
+        h.tick(TickParts { t_ms: t0 + 60_000, us: [200_000, 0, 0, 0, 0, 0], ..Default::default() }, cfg.degraded_sample_ms);
         assert_eq!(h.slow_tick, Some(slow));
         // Alone it doesn't make Celador degraded; with a reason it explains it.
         assert!(h.reasons(t0 + 2_000, &cfg).is_empty());
@@ -2156,6 +2369,22 @@ mod tests {
         assert!(j.contains("\"slowest_part\":\"sample\"") && j.contains("\"prof_fold\":120000"), "{j}");
         // Past 10 minutes it is no longer mentioned.
         assert!(!h.reasons(t0 + 700_000, &cfg).iter().any(|x| x.contains("slowest")));
+
+        // With the sample's pass stats, the reason says where the sample's
+        // time went: waiting (wall far above own CPU), which read, own
+        // page-ins, and whether the budget cut the pass.
+        let mut h = Health::default();
+        let mut pass = celador_core::sample::PassStats { wall_ns: 1_020_000_000, cpu_ns: 40_000_000, read: 412, carried: 2_188, pageins: 3, ..Default::default() };
+        pass.read_ns[2] = 700_000_000;
+        pass.slowest = (3, 4242, 300_000_000);
+        h.tick(TickParts { t_ms: t0, us: [1_020_000, 100, 10, 0, 500, 100], pass }, cfg.degraded_sample_ms);
+        h.mark("event loop busy", t0, "1100 ms in one iteration, 50 ms of it own CPU".into());
+        let r = h.reasons(t0 + 1_000, &cfg);
+        let last = r.last().unwrap();
+        assert!(
+            last.ends_with("most in sample (1020 ms): wall 1020 ms, CPU 40 ms, rusage 700 ms, slowest read threads pid 4242 300 ms, 3 own page-ins, read 412 of 2600 (budget)"),
+            "{last}"
+        );
     }
 
     #[test]

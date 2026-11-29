@@ -91,6 +91,10 @@ impl<'a> R<'a> {
     pub fn of32(&mut self) -> Option<Option<f32>> {
         self.f32().map(|v| if v.is_nan() { None } else { Some(v) })
     }
+    /// Nothing left to read (an older file without a later section).
+    pub fn at_end(&self) -> bool {
+        self.i >= self.b.len()
+    }
     /// A count, refused when larger than `max` (a damaged file).
     pub fn count(&mut self, max: usize) -> Option<usize> {
         let n = self.u32()? as usize;

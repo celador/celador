@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 # Celador.app, the menu bar app (SPEC "Menu bar app"). AppKit through the
-# three objc2 crates only; the socket client, the menu model and the ping are
-# plain std. scripts/build-app.sh assembles target/Celador.app from this binary.
+# three objc2 crates only (the status item, its panel and the menus); the
+# socket client, the menu and panel models and the ping are plain std. scripts/build-app.sh assembles target/Celador.app from this binary.
 [[bin]]
 name = "celador-app"
 path = "src/main.rs"
@@ -33,6 +33,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "objc2-core-foundation",
     "NSApplication",
+    "NSAppearance",
     "NSAttributedString",
     "NSBezierPath",
     "NSBitmapImageRep",
@@ -41,23 +42,33 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSCell",
     "NSColor",
     "NSControl",
+    "NSEvent",
     "NSFont",
+    "NSFontDescriptor",
     "NSGraphics",
     "NSGraphicsContext",
     "NSImage",
     "NSImageRep",
+    "NSImageView",
+    "NSLayoutConstraint",
     "NSMenu",
     "NSMenuItem",
+    "NSPanel",
     "NSParagraphStyle",
     "NSPasteboard",
     "NSResponder",
     "NSRunningApplication",
+    "NSScreen",
     "NSStatusBar",
     "NSStatusBarButton",
     "NSStatusItem",
     "NSStringDrawing",
     "NSText",
+    "NSTextField",
     "NSView",
     "NSWindow",
     "NSWorkspace",
 ] }
+
+[lints]
+workspace = true

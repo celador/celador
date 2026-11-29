@@ -124,7 +124,8 @@ pub enum Cmd {
     /// The Chronic list.
     Chronic,
     /// Everything running and set to start, by tier (optionally one tier).
-    Inventory { tier: Option<String> },
+    /// `per_tier`: at most this many rows per tier (the menu shows 25).
+    Inventory { tier: Option<String>, per_tier: Option<u64> },
     Recheck { id: String },
     Pause { until: PauseUntil },
     Resume,
@@ -263,7 +264,7 @@ pub fn parse_request(line: &str, dev: bool) -> (J, Result<Cmd, String>) {
                         return Err(format!("tier `{x}`: typical, probably_okay, iffy or wtf"));
                     }
                 }
-                Cmd::Inventory { tier: t }
+                Cmd::Inventory { tier: t, per_tier: json::get_u64(&v, "per_tier").filter(|n| *n > 0) }
             }
             "recheck" => Cmd::Recheck { id: req_str(&v, "finding")? },
             "pause" => {
@@ -278,8 +279,8 @@ pub fn parse_request(line: &str, dev: bool) -> (J, Result<Cmd, String>) {
             },
             "dev_inject" => {
                 let signal = req_str(&v, "signal")?;
-                if !["memory", "cpu", "screen", "starved", "reports", "record", "all"].contains(&signal.as_str()) {
-                    return Err(format!("unknown signal `{signal}`: memory, cpu, screen, starved, reports, record (the record can't be written) or all"));
+                if !["memory", "cpu", "screen", "starved", "reports", "pressure", "record", "all"].contains(&signal.as_str()) {
+                    return Err(format!("unknown signal `{signal}`: memory, cpu, screen, starved, reports, pressure (memory pressure reads critical), record (the record can't be written) or all"));
                 }
                 Cmd::DevInject { signal, on: json::get_bool(&v, "on").unwrap_or(true) }
             }
